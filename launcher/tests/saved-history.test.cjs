@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { historyPath, fetchJson, readSavedHistory } = require("../electron/saved-history.cjs");
+const { historyPath, fetchJson, readSavedHistory, readSavedAccount } = require("../electron/saved-history.cjs");
 const id = "11111111-1111-1111-1111-111111111111";
 const json = value => new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } });
 
@@ -44,4 +44,30 @@ test("DEV history uses the existing session; returns only hashed identity and re
   } finally {
     if(old===undefined)delete process.env.CODEX_WEB_GPT_HISTORY_ENABLED;else process.env.CODEX_WEB_GPT_HISTORY_ENABLED=old;
   }
+});
+
+test('the active account is sampled again after a history response from a previous owner', async t => {
+  const old = process.env.CODEX_WEB_GPT_HISTORY_ENABLED;
+  process.env.CODEX_WEB_GPT_HISTORY_ENABLED = '1';
+  t.after(() => {
+    if (old === undefined) delete process.env.CODEX_WEB_GPT_HISTORY_ENABLED;
+    else process.env.CODEX_WEB_GPT_HISTORY_ENABLED = old;
+  });
+  let owner = 'first', lookups = 0;
+  const session = {fetch:async (url, init) => {
+    if (url.endsWith('/api/auth/session')) {
+      lookups++;
+      assert.equal(init.cache,'no-store');
+      assert.equal(init.headers.authorization, undefined);
+      return json({user:{id:owner},accessToken:'fixture'});
+    }
+    owner = 'second';
+    return json({conversation_id:id,mapping:{}});
+  }};
+  const host = {profile:'development',browserInteractionMode:()=>'automatic',view:{webContents:{session}}};
+  const snapshot = await readSavedHistory(host,{operation:'conversation',id});
+  const current = await readSavedAccount(host);
+  assert.match(current,/^[a-f0-9]{64}$/);
+  assert.notEqual(current,snapshot.accountKey);
+  assert.equal(lookups,2);
 });

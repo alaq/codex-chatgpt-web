@@ -7,6 +7,7 @@ const {createHash, randomUUID} = require('node:crypto');
 const history = require('../electron/saved-history.cjs');
 let read;
 history.readSavedHistory = (...args) => read(...args);
+history.readSavedAccount = async host => host.accountKey;
 const {SavedSender, savedSendStatus, recordSendState} = require('../electron/saved-send.cjs');
 const hash = s => createHash('sha256').update(s).digest('hex');
 
@@ -24,6 +25,7 @@ function fixture(t) {
   const host = {profile: 'development', browserInteractionMode: () => 'automatic',
     withManualOperation: async (_, call) => call()};
   const target = {accountKey: hash('fixture'), conversationId: randomUUID()};
+  host.accountKey = target.accountKey;
   const dir = path.join(root, hash(target.accountKey + ':' + target.conversationId));
   fs.mkdirSync(dir, {mode: 0o700});
   const [parent, user, answer] = [randomUUID(), randomUUID(), randomUUID()];
@@ -59,7 +61,7 @@ test('a newer refusal can only recover the original returned click and only its 
   const p = await f.identify();
   assert.equal(p.priorTransactionId, f.record.transactionId);
   assert.equal(f.status().phase, 'needs_recovery');
-  assert.deepEqual(await f.verify(p), {...p, priorMessageId:f.user, guardVersion:1});
+  assert.deepEqual(await f.verify(p), {...p, priorMessageId:f.user, guardVersion:2});
   assert.equal(f.status().phase, 'complete');
   await assert.rejects(f.verify(p), /saved_prior_unconfirmed/);
   assert.equal(savedSendStatus(f.host, other).phase, 'needs_recovery');
@@ -131,6 +133,7 @@ function retry(f, prepare = () => {}) {
   let opens = 0, clicks = 0;
   const request = {version:1,...f.target,transactionId:hash('next'),text:'Follow up',reconcileOnly:false};
   const sender = new SavedSender({directory:f.root, attempts:1,
+    verifyAccount: async () => f.host.accountKey,
     readHistory: async id => {assert.equal(id, f.target.conversationId); return read(f.host, {operation:'conversation',id});},
     openConversation: async id => {
       assert.equal(id, f.target.conversationId);
@@ -229,4 +232,98 @@ test('a malformed proof or disappearing original cannot be treated as an absent 
   fs.writeFileSync(path.join(path.dirname(f.journals[0]),'prior-proof.json'), 'null');
   await assert.rejects(b.send(), /invalid_record/);
   assert.deepEqual(b.counts(), [0,0]);
+});
+
+function lookup(f) {
+  return {version:1,...f.target,transactionId:f.record.transactionId,text:'Example',reconcileOnly:true};
+}
+
+test('failed earlier check cannot be bypassed by ordinary lookup or replay after restart', async t => {
+  const f = fixture(t);
+  replace(f, 3600);
+  await assert.rejects(f.verify(await f.identify()), /saved_prior_unconfirmed/);
+  for (const reconcileOnly of [true, false]) {
+    const a = retry(f);
+    await assert.rejects(a.send({...lookup(f),reconcileOnly}), /saved_send_uncertain/);
+    assert.deepEqual(a.counts(), [0,0]);
+  }
+  const b = retry(f);
+  await assert.rejects(b.send(), /uncertain_prior/);
+  assert.deepEqual(b.counts(), [0,0]);
+  for (const file of f.journals) assert.deepEqual(JSON.parse(fs.readFileSync(file)), f.record);
+});
+
+test('ordinary lookup can pin a valid original but cannot rebind it after restart', async t => {
+  const f = fixture(t);
+  const a = retry(f);
+  assert.equal((await a.send(lookup(f))).userMessageId, f.user);
+  assert.deepEqual(a.counts(), [0,0]);
+  replace(f);
+  const b = retry(f);
+  await assert.rejects(b.send(lookup(f)), /saved_send_uncertain/);
+  await assert.rejects(b.send(), /uncertain_prior/);
+  assert.deepEqual(b.counts(), [0,0]);
+});
+
+test('last history snapshot cannot authorize dispatch after a mid-read account swap', async t => {
+  const f = fixture(t);
+  await f.verify(await f.identify());
+  let swapped = false;
+  const b = retry(f, () => {
+    read = async () => {
+      const snapshot = f.envelope();
+      f.host.accountKey = hash('different owner');
+      swapped = true;
+      return snapshot;
+    };
+  });
+  await assert.rejects(b.send(), /saved_send_account_mismatch/);
+  assert(swapped);
+  assert.deepEqual(b.counts(), [1,0]);
+  for (const file of f.journals) assert.deepEqual(JSON.parse(fs.readFileSync(file)), f.record);
+});
+
+test('an owner change during proof lookup prevents explicit and ordinary confirmation', async t => {
+  const f = fixture(t);
+  const pin = await f.identify();
+  read = async () => {
+    const snapshot = f.envelope();
+    f.host.accountKey = hash('different owner');
+    return snapshot;
+  };
+  await assert.rejects(f.verify(pin), /saved_prior_unconfirmed/);
+  await assert.rejects(retry(f).send(lookup(f)), /saved_send_account_mismatch/);
+  assert.equal(f.status().phase, 'needs_recovery');
+});
+
+test('ordinary lookup without a proof still needs the returned click and completed source branch', async t => {
+  const f = fixture(t);
+  for (const change of [
+    () => {f.data.mapping[f.answer].message.end_turn = false;},
+    () => {f.data.mapping[f.answer].message.end_turn = true; f.data.mapping[f.answer].parent = f.parent;},
+    () => {
+      f.data.mapping[f.answer].parent = f.user;
+      for (const file of f.journals) fs.writeFileSync(file, JSON.stringify({...f.record,submitOutcome:'unknown'}));
+    },
+    () => {fs.unlinkSync(f.journals[1]);},
+  ]) {
+    change();
+    const a = retry(f);
+    await assert.rejects(a.send(lookup(f)), /saved_send_uncertain/);
+    await assert.rejects(a.send(), /uncertain_prior/);
+    assert.deepEqual(a.counts(), [0,0]);
+  }
+});
+
+test('the last owner check cannot hide a change to the original journal', async t => {
+  const f = fixture(t);
+  await f.verify(await f.identify());
+  const b = retry(f, () => {
+    Object.defineProperty(f.host, 'accountKey', {get() {
+      fs.writeFileSync(f.journals[1], JSON.stringify({...f.record, changed:true}));
+      return f.target.accountKey;
+    }});
+  });
+  await assert.rejects(b.send(), /uncertain_prior/);
+  assert.deepEqual(b.counts(), [1,0]);
 });

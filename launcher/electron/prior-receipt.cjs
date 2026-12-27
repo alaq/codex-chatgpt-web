@@ -80,26 +80,31 @@ function revalidatePrior(root, target, data, proof, readRecord, acknowledgedMess
   requireProof(isDeepStrictEqual(proof, proofFor(root, target, data, readRecord, acknowledgedMessage)));
 }
 
-async function checkPrior(request, {root, readRecord, writeRecord, readHistory, acknowledgedMessage, current}) {
+// An ordinary lookup for the original request must preserve exactly the
+// same proof as an explicit check, even across a fresh sender process.
+function rememberProof(root, proof, readRecord, writeRecord) {
+  const file = path.join(root, digest(proof.accountKey + ':' + proof.conversationId), 'prior-proof.json');
+  const previous = readRecord(file);
+  if (previous !== null) requireProof(isDeepStrictEqual(previous, proof));
+  else writeRecord(file, proof);
+}
+
+async function checkPrior(request, {root, readRecord, writeRecord, readHistory, verifyAccount, acknowledgedMessage, current}) {
   const {accountKey, conversationId, action} = request;
   const target = {accountKey, conversationId};
   const identify = action === 'identify_prior';
   requireProof((identify || action === 'verify_prior') && hash(accountKey) && uuid(conversationId)
     && Object.keys(request).length === (identify ? 3 : 5) && path.isAbsolute(root) && current());
   const record = pinnedRecord(root, target, readRecord);
-  const pin = {version: 1, guardVersion: 1, ...target, priorTransactionId: record.transactionId, revision: digest(JSON.stringify(record))};
+  const pin = {version: 1, guardVersion: 2, ...target, priorTransactionId: record.transactionId, revision: digest(JSON.stringify(record))};
   if (identify) return pin;
   requireProof(request.priorTransactionId === pin.priorTransactionId && request.revision === pin.revision);
   const result = await readHistory(conversationId);
-  requireProof(result.version === 1 && result.accountKey === accountKey);
+  requireProof(result.version === 1 && result.accountKey === accountKey && await verifyAccount() === accountKey);
   const proof = proofFor(root, target, JSON.parse(result.raw), readRecord, acknowledgedMessage);
   requireProof(current() && proof.revision === pin.revision && proof.priorTransactionId === pin.priorTransactionId);
-  const file = path.join(root, digest(accountKey + ':' + conversationId), 'prior-proof.json');
-  const previous = readRecord(file);
-  // Rechecking after a source replacement must not rebind an existing proof.
-  if (previous !== null) requireProof(isDeepStrictEqual(previous, proof));
-  else writeRecord(file, proof);
+  rememberProof(root, proof, readRecord, writeRecord);
   return {...pin, priorMessageId: proof.priorMessageId};
 }
 
-module.exports = {checkPrior, revalidatePrior};
+module.exports = {checkPrior, revalidatePrior, proofFor, rememberProof};

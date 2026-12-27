@@ -66,9 +66,16 @@ pending click. Accepted and unattempted results echo the request identity.
 On the authenticated saved-status route, `identify_prior` pins matching private
 journal copies. `verify_prior` requires that transaction and revision plus a
 unique direct user child on the current branch and a finished answer. Both
-responses include `guardVersion: 1`. A successful check writes a separate
+responses include `guardVersion: 2`. A successful check writes a separate
 `prior-proof.json` containing IDs and hashes. It leaves both original journal
 entries intact and submits nothing.
+
+An ordinary lookup of a pending text transaction also requires this evidence.
+A failed earlier check or a restart cannot fall back to matching words alone.
+A verified lookup keeps the same proof for the later explicit send. The
+collector samples the signed-in owner again after the conversation response,
+including during recovery and right before the next submission. An unavailable
+or changed owner or a replaced browser session blocks dispatch.
 
 The next explicit send compares that proof with the original journals and fresh
 signed-in history before opening the composer and again after preparation. Only

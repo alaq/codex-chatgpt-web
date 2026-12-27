@@ -15,8 +15,8 @@ function fixture(t) {
     data.mapping[userId] = { parent: "head", message: { id: userId, author: { role: "user" }, content: { content_type: "text", parts: [request.text] } } };
     data.current_node = userId;
   };
-  const opts = { directory, readHistory: async () => ({ accountKey: request.accountKey, raw: JSON.stringify(data) }),
-    openConversation: async () => ({ prepare: async () => prepare(), submit: async () => { clicks++; submit(); }, close: async () => {} }), wait: async () => {}, attempts: 2 };
+  const opts = { directory, verifyAccount: async () => request.accountKey, readHistory: async () => ({ version:1, accountKey: request.accountKey, raw: JSON.stringify(data) }),
+    openConversation: async () => ({ prepare: async () => prepare(), submit: async () => { clicks++; return submit(); }, close: async () => {} }), wait: async () => {}, attempts: 2 };
   return { data, opts, sender: new SavedSender(opts), clicks: () => clicks, prepare: fn => prepare = fn, submit: fn => submit = fn };
 }
 test("saved send rejects malformed/oversized input and disabled launcher", async () => {
@@ -83,11 +83,21 @@ test("account mismatch, active generation, and changed head prevent a click", as
 });
 test("same text under a different parent or multiple candidates never resolves an uncertain send", async t => {
   const f = fixture(t);
+  const parent = '33333333-3333-4333-8333-333333333333';
+  const answer = '44444444-4444-4444-8444-444444444444';
+  f.data.mapping[parent] = {id:parent, message:f.data.mapping.head.message};
+  f.data.current_node = parent;
   f.submit(() => {
-    f.data.mapping[userId] = { parent: "different", message: { id: userId, author: { role: "user" }, content: { content_type: "text", parts: [request.text] } } };
+    f.data.mapping[userId] = {id:userId, parent:'different', message:{id:userId,
+      author:{role:'user'}, status:'finished_successfully', create_time:Date.now()/1000,
+      content:{content_type:'text',parts:[request.text]}}};
+    f.data.mapping[answer] = {id:answer, parent:userId,
+      message:{author:{role:'assistant'}, status:'finished_successfully', end_turn:true}};
+    f.data.current_node = answer;
+    return {outcome:'click_returned'};
   });
   await assert.rejects(f.sender.send(request), /uncertain/);
-  f.data.mapping[userId].parent = "head";
+  f.data.mapping[userId].parent = parent;
   f.data.mapping.other = f.data.mapping[userId];
   await assert.rejects(f.sender.send(request), /uncertain/);
   delete f.data.mapping.other;
@@ -138,4 +148,21 @@ test("only browser-created NBSP substitutions can repair an existing draft", () 
   for (const [actual, expected] of [['A B', 'A\u00a0B'], ['A B','A  B'], ['A\nB','A B'], ['Different','Requested']]) {
     assert(!matches(actual, expected));
   }
+});
+
+test('owner validation is mandatory after the last read even without a prior transaction', async t => {
+  const f = fixture(t);
+  for (const verifyAccount of [undefined, async () => 'c'.repeat(64), async () => {throw new Error('unavailable');}]) {
+    const sender = new SavedSender({...f.opts, verifyAccount});
+    await assert.rejects(sender.send(request), /saved_send_account_/);
+  }
+  assert.equal(f.clicks(), 0);
+});
+
+test('the prepared composer must still belong to the verified browser session', async t => {
+  const f = fixture(t);
+  const sender = new SavedSender({...f.opts, openConversation:async () =>
+    ({...await f.opts.openConversation(), sameSession:() => false})});
+  await assert.rejects(sender.send(request), /saved_send_account_mismatch/);
+  assert.equal(f.clicks(), 0);
 });

@@ -2,10 +2,10 @@
 // It never calls the Temporary Chat sender or forwards session credentials.
 const fs = require("node:fs");
 const {isDeepStrictEqual} = require('node:util');
-const {revalidatePrior} = require('./prior-receipt.cjs');
+const {revalidatePrior, proofFor, rememberProof} = require('./prior-receipt.cjs');
 const path = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
-const { readSavedHistory } = require("./saved-history.cjs");
+const { readSavedHistory, readSavedAccount } = require("./saved-history.cjs");
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const HASH = /^[a-f0-9]{64}$/;
@@ -150,8 +150,8 @@ function insertComposerText(editor, text) {
 }
 
 class SavedSender {
-  constructor({ directory, readHistory, openConversation, wait = delay, attempts = 20, backgroundClose = false, onState = () => {} }) {
-    Object.assign(this, { directory, readHistory, openConversation, wait, attempts, backgroundClose, onState });
+  constructor({ directory, readHistory, verifyAccount, openConversation, wait = delay, attempts = 20, backgroundClose = false, onState = () => {} }) {
+    Object.assign(this, { directory, readHistory, verifyAccount, openConversation, wait, attempts, backgroundClose, onState });
     this.busy = false;
   }
   async send(request) {
@@ -171,12 +171,22 @@ class SavedSender {
       const original = readRecord(file);
       const previous = original || (same ? active : null);
       if (!previous && !request.reconcileOnly) this.onState(request, 'preparing');
+      const unresolvedText = previous?.status === 'submitting' && !identity.attachments;
+      const checkOwner = async () => {
+        let account;
+        try { account = await this.verifyAccount(); }
+        catch { throw fail('saved_send_account_unavailable'); }
+        if (account !== request.accountKey || (ui?.sameSession && !ui.sameSession())) {
+          throw fail('saved_send_account_mismatch');
+        }
+      };
       const readSource = async () => {
         const envelope = await this.readHistory(request.conversationId);
-        if (proof && envelope.version !== 1) throw fail('saved_send_source_identity_changed');
+        if ((proof || unresolvedText) && envelope.version !== 1) throw fail('saved_send_source_identity_changed');
         return checkedHistory(envelope, request);
       };
       let data = await readSource();
+      if (unresolvedText || (proof && same)) await checkOwner();
       const unchanged = () => {
         if (!isDeepStrictEqual(readRecord(activeFile), active) || !isDeepStrictEqual(readRecord(proofFile), proof)
             || !isDeepStrictEqual(readRecord(file), original)) throw fail('saved_send_uncertain');
@@ -216,10 +226,20 @@ class SavedSender {
         return record;
       };
       if (previous) {
-        if (proof && (same || proof.priorTransactionId === request.transactionId)) {
-          verifyPrior();
+        if (unresolvedText || (proof && (same || proof.priorTransactionId === request.transactionId))) {
+          // Never send a durable pending text click through loose settlement.
+          // Recompute from both journals even when a prior check failed or
+          // no in-memory phase or saved proof survived a restart.
+          if (!same) throw fail('saved_send_uncertain');
+          let verified;
+          try {
+            verified = proofFor(this.directory, request, data, readRecord, acknowledgedMessage);
+            if (verified.priorTransactionId !== request.transactionId) throw fail('saved_send_uncertain');
+            rememberProof(this.directory, verified, readRecord, writeRecord);
+          } catch { throw fail('saved_send_uncertain'); }
           accepted = true;
-          return {version: 1, status: 'accepted', userMessageId: proof.priorMessageId, attachmentIDs: [], replayed: true};
+          this.onState(request, 'complete');
+          return {version: 1, status: 'accepted', userMessageId: verified.priorMessageId, attachmentIDs: [], replayed: true};
         }
         if (!same && previous.status !== 'accepted') throw fail('saved_send_uncertain');
         const done = settle(previous);
@@ -239,6 +259,10 @@ class SavedSender {
       data = await readSource();
       checkIdle(data);
       if (data.current_node !== parentId) throw fail("saved_send_source_changed");
+      // History samples the account before fetching the conversation. The
+      // owner can change during that fetch. Recheck after it finishes, then
+      // compare the journals again before the synchronous submission fence.
+      await checkOwner();
       unchanged();
       if (proof) {
         verifyPrior();
@@ -291,8 +315,9 @@ async function openSavedConversation(host, id, expectedText, attachments = []) {
   const { BrowserWindow } = require("electron");
   const creating = id === 'new';
   const url = creating ? 'https://chatgpt.com/' : `https://chatgpt.com/c/${id}`;
+  const session = host.view.webContents.session;
   const win = new BrowserWindow({ show: false, width: 1000, height: 900, webPreferences: {
-    session: host.view.webContents.session, nodeIntegration: false, contextIsolation: true, sandbox: true, backgroundThrottling: false,
+    session, nodeIntegration: false, contextIsolation: true, sandbox: true, backgroundThrottling: false,
   } });
   const contents = win.webContents;
   contents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -339,6 +364,7 @@ async function openSavedConversation(host, id, expectedText, attachments = []) {
     throw fail(error.code === "saved_send_existing_draft" ? error.code : diagnostic.challenge ? 'saved_send_challenge' : diagnostic.loginRequired ? 'saved_send_login_required' : "saved_send_composer_unavailable");
   }
   return {
+    sameSession: () => host.view?.webContents?.session === session && contents.session === session,
     async conversationId() { return contents.getURL().match(/^https:\/\/chatgpt\.com\/c\/([a-f0-9-]{36})$/)?.[1] || null; },
     async prepare(text) {
       if (contents.getURL() !== url) throw fail("saved_send_wrong_page");
@@ -431,6 +457,7 @@ async function checkEarlierSend(host, request) {
       try {
         const result = await require('./prior-receipt.cjs').checkPrior(request, {
           root, readRecord, writeRecord, acknowledgedMessage, current,
+          verifyAccount: () => readSavedAccount(host),
           readHistory: id => readSavedHistory(host, {operation: 'conversation', id}),
         });
         if (!current()) throw fail('saved_prior_unconfirmed');
@@ -461,6 +488,7 @@ async function sendSavedConversation(host, request) {
   validateRequest(request);
   sender ??= new SavedSender({ directory: process.env.CODEX_WEB_GPT_SAVED_SEND_DIR,
     backgroundClose: true, onState: recordSendState,
+    verifyAccount: () => readSavedAccount(host),
     readHistory: id => readSavedHistory(host, { operation: "conversation", id }),
     openConversation: (id, text, attachments) => openSavedConversation(host, id, text, attachments) });
   try {

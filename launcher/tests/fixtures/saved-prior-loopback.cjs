@@ -17,9 +17,10 @@ const data = {conversation_id:id,current_node:parent,mapping:{
 }};
 const user = (id,parent,text) => ({id,parent,message:{id,author:{role:'user'},status:'finished_successfully',
   create_time:Date.now()/1000,content:{content_type:'text',parts:[text]}}});
-let opens = 0, clicks = 0, sourceAccount = accountKey, duringPreparation;
+let opens = 0, clicks = 0, sourceAccount = accountKey, duringPreparation, swapDuringRead = false;
 function changeSource(action) {
-  if (action === 'wrong-account') sourceAccount = 'b'.repeat(64);
+  if (action === 'swap-during-read') swapDuringRead = true;
+  else if (action === 'wrong-account') sourceAccount = 'b'.repeat(64);
   else if (action === 'alternate-branch') data.mapping[answer].parent = parent;
   else if (action === 'missing') delete data.mapping[earlier];
   else if (action === 'replace') {
@@ -31,7 +32,7 @@ function changeSource(action) {
   } else assert.fail('unknown fixture action');
 }
 class FakeWindow {
-  constructor() {
+  constructor(options) {
     const editor = {tagName:'TEXTAREA', value:++opens === 1 ? 'First fixture' : 'Second fixture'};
     const button = {click() {
       if (++clicks === 2) {
@@ -45,7 +46,7 @@ class FakeWindow {
       if (selector === 'button[data-testid="send-button"]') return button;
       return null;
     }};
-    this.webContents = {
+    this.webContents = {session:options.webPreferences.session,
       on() {}, setWindowOpenHandler() {}, getURL: () => location.href,
       loadURL: async url => {assert.equal(url,'https://chatgpt.com/c/'+id);location.href=url;},
       executeJavaScript: async script => {
@@ -61,9 +62,16 @@ class FakeWindow {
   isDestroyed() { return !!this.closed; }
 }
 require.cache[require.resolve('electron')] = {exports:{BrowserWindow:FakeWindow},loaded:true};
-require('../../electron/saved-history.cjs').readSavedHistory = async (_, op) => {
+const history = require('../../electron/saved-history.cjs');
+history.readSavedAccount = async () => sourceAccount;
+history.readSavedHistory = async (_, op) => {
   assert.deepEqual(op,{operation:'conversation',id});
-  return {version:1,accountKey:sourceAccount,raw:JSON.stringify(data)};
+  const snapshot = {version:1,accountKey:sourceAccount,raw:JSON.stringify(data)};
+  if (swapDuringRead) {
+    swapDuringRead = false;
+    sourceAccount = 'b'.repeat(64);
+  }
+  return snapshot;
 };
 const {SavedSender} = require('../../electron/saved-send.cjs');
 const send = SavedSender.prototype.send;
