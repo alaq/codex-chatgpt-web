@@ -356,12 +356,44 @@ let sender;
 const sendStates = new Map();
 function recordSendState(request, phase) {
   sendStates.set(`${request.accountKey}:${request.conversationId}`, {version: 1, phase, updatedAt: Date.now()});
-  for (const [key, value] of sendStates) if (Date.now() - value.updatedAt > 10 * 60 * 1000) sendStates.delete(key);
+  for (const [key, value] of sendStates) if (!value.priorRevision && Date.now() - value.updatedAt > 10 * 60 * 1000) sendStates.delete(key);
 }
+async function checkEarlierSend(host, request) {
+  const root = process.env.CODEX_WEB_GPT_SAVED_SEND_DIR;
+  const key = request.accountKey + ':' + request.conversationId;
+  const state = sendStates.get(key);
+  const current = () => !sender?.busy && sendStates.get(key) === state && host.browserInteractionMode() === 'automatic'
+    && (!state || ['needs_recovery', 'not_sent'].includes(state.phase))
+    && (request.action === 'identify_prior' || (state?.priorRevision && state.priorRevision === request.revision))
+    && process.env.CODEX_WEB_GPT_SAVED_SEND_DIR === root && process.env.CODEX_WEB_GPT_SAVED_SEND_ENABLED === '1';
+  try {
+    return await host.withManualOperation('saved receipt check', async () => {
+      try {
+        const result = await require('./prior-receipt.cjs').checkPrior(request, {
+          root, readRecord, acknowledgedMessage, current,
+          readHistory: id => readSavedHistory(host, {operation: 'conversation', id}),
+        });
+        if (!current()) throw fail('saved_prior_unconfirmed');
+        // Do not let expiry of a newer refusal imply that a pinned click
+        // settled. Only a positive check can publish completion here.
+        if (result.priorMessageId) recordSendState(request, 'complete');
+        else sendStates.set(key, {version: 1, phase: 'needs_recovery', updatedAt: Date.now(), priorRevision: result.revision});
+        return result;
+      } catch {
+        throw fail('saved_prior_unconfirmed');
+      }
+    });
+  } catch {
+    throw fail('saved_prior_unconfirmed');
+  }
+}
+
 function savedSendStatus(host, request) {
   if (host.profile !== 'development' || process.env.CODEX_WEB_GPT_SAVED_SEND_ENABLED !== '1') throw fail('saved_send_disabled');
+  if (request?.action === 'identify_prior' || request?.action === 'verify_prior') return checkEarlierSend(host, request);
   if (!request || !HASH.test(request.accountKey || '') || !UUID.test(request.conversationId || '') || Object.keys(request).some(k => !['accountKey', 'conversationId'].includes(k))) throw fail('saved_send_invalid_request');
   const state = sendStates.get(`${request.accountKey}:${request.conversationId}`);
+  if (state?.priorRevision) return {version: 1, phase: state.phase, updatedAt: state.updatedAt};
   return state && Date.now() - state.updatedAt < 300000 ? state : {version: 1, phase: 'idle', updatedAt: Date.now()};
 }
 async function sendSavedConversation(host, request) {

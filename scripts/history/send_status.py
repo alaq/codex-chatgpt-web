@@ -15,7 +15,7 @@ if __name__ == '__main__':
         body = json.loads(sys.stdin.buffer.read(2048))
         req = urllib.request.Request(client.endpoint.rstrip('/') + '/v1/saved/status', data=json.dumps(body).encode(),
             headers={'Authorization': 'Bearer ' + client.token, 'Content-Type': 'application/json'})
-        with client.opener.open(req, timeout=10) as response:
+        with client.opener.open(req, timeout=60 if body.get('action') == 'verify_prior' else 10) as response:
             print(response.read(2048).decode())
     except Exception:
         print('{"version":1,"phase":"unavailable"}')
