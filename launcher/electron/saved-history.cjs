@@ -58,12 +58,11 @@ async function fetchJson(session, path, token, maxBytes = MAX_BYTES) {
   } finally { clearTimeout(timeout); }
 }
 
-async function readSavedHistory(host, request) {
+async function signedInSession(host) {
   if (host.profile !== "development" || process.env.CODEX_WEB_GPT_HISTORY_ENABLED !== "1") {
     throw new Error("Saved-history pilot is not enabled in this DEV launcher");
   }
   if (host.browserInteractionMode() !== "automatic") throw new Error("Saved-history reading requires automatic mode");
-  const path = historyPath(request);
   const session = host.view?.webContents?.session;
   if (!session) throw new Error("History browser session is unavailable");
   const { data: auth } = await fetchJson(session, "/api/auth/session", undefined, 1024 * 1024);
@@ -72,6 +71,19 @@ async function readSavedHistory(host, request) {
     throw new Error("History requires a signed-in ChatGPT session");
   }
   const accountKey = createHash("sha256").update(`chatgpt-history-v1:${auth.user.id}`).digest("hex");
+  if (host.view?.webContents?.session !== session) throw new Error("History browser session changed");
+  return { session, accountKey, auth };
+}
+
+// Sample the active owner independently of any in-flight history response.
+// Only the hashed identity leaves the history module.
+async function readSavedAccount(host) {
+  return (await signedInSession(host)).accountKey;
+}
+
+async function readSavedHistory(host, request) {
+  const path = historyPath(request);
+  const { session, accountKey, auth } = await signedInSession(host);
   const startedAt = new Date().toISOString();
   const { data, raw } = await fetchJson(session, path, auth.accessToken);
   if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid history object");
@@ -82,4 +94,4 @@ async function readSavedHistory(host, request) {
   return { version: 1, accountKey, startedAt, finishedAt: new Date().toISOString(), path, raw };
 }
 
-module.exports = { historyPath, fetchJson, readSavedHistory };
+module.exports = { historyPath, fetchJson, readSavedHistory, readSavedAccount };

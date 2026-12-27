@@ -1,9 +1,11 @@
 // Separate from the task adapter: this continues an existing saved conversation.
 // It never calls the Temporary Chat sender or forwards session credentials.
 const fs = require("node:fs");
+const {isDeepStrictEqual} = require('node:util');
+const {revalidatePrior, proofFor, rememberProof} = require('./prior-receipt.cjs');
 const path = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
-const { readSavedHistory } = require("./saved-history.cjs");
+const { readSavedHistory, readSavedAccount } = require("./saved-history.cjs");
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const HASH = /^[a-f0-9]{64}$/;
@@ -29,7 +31,8 @@ function validateRequest(r) {
   if (!r || typeof r !== "object" || Array.isArray(r) || r.version !== 1
     || !UUID.test(r.conversationId || "") || !HASH.test(r.accountKey || "") || !HASH.test(r.transactionId || "")
     || typeof r.text !== "string" || (!r.text.trim() && !r.attachments?.length) || Buffer.byteLength(r.text) > 12000 || r.text.includes("\0")
-    || Object.keys(r).some(k => !["version", "conversationId", "accountKey", "transactionId", "text", "attachments"].includes(k))) {
+    || (r.reconcileOnly !== undefined && typeof r.reconcileOnly !== 'boolean')
+    || Object.keys(r).some(k => !["version", "conversationId", "accountKey", "transactionId", "text", "attachments", "reconcileOnly"].includes(k))) {
     throw fail("saved_send_invalid_request");
   }
   const attachments = attachmentManifest(r.attachments);
@@ -47,7 +50,11 @@ function readRecord(file) {
   try { st = fs.lstatSync(file); } catch (e) { if (e.code === "ENOENT") return null; throw e; }
   if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || (st.mode & 0o077) || st.uid !== process.getuid() || st.size > 4096) throw fail("saved_send_unsafe_record");
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-  try { return JSON.parse(fs.readFileSync(fd, "utf8")); } finally { fs.closeSync(fd); }
+  try {
+    const record = JSON.parse(fs.readFileSync(fd, "utf8"));
+    if (!record || typeof record !== 'object' || Array.isArray(record)) throw fail('saved_send_invalid_record');
+    return record;
+  } finally { fs.closeSync(fd); }
 }
 function writeRecord(file, record) {
   const tmp = `${file}.${randomUUID()}.tmp`;
@@ -143,8 +150,8 @@ function insertComposerText(editor, text) {
 }
 
 class SavedSender {
-  constructor({ directory, readHistory, openConversation, wait = delay, attempts = 20, backgroundClose = false, onState = () => {} }) {
-    Object.assign(this, { directory, readHistory, openConversation, wait, attempts, backgroundClose, onState });
+  constructor({ directory, readHistory, verifyAccount, openConversation, wait = delay, attempts = 20, backgroundClose = false, onState = () => {} }) {
+    Object.assign(this, { directory, readHistory, verifyAccount, openConversation, wait, attempts, backgroundClose, onState });
     this.busy = false;
   }
   async send(request) {
@@ -152,15 +159,51 @@ class SavedSender {
     if (!path.isAbsolute(this.directory)) throw fail("saved_send_unsafe_state_directory");
     if (this.busy) throw fail("saved_send_busy");
     this.busy = true;
-    let ui, accepted = false;
-    this.onState(request, 'preparing');
+    let ui, accepted = false, notSent = false;
     try {
       privateDirectory(this.directory);
       const dir = path.join(this.directory, hash(`${request.accountKey}:${request.conversationId}`));
       privateDirectory(dir);
       const file = path.join(dir, `${request.transactionId}.json`), activeFile = path.join(dir, "active.json");
-      let data = checkedHistory(await this.readHistory(request.conversationId), request);
-      const previous = readRecord(file);
+      const proofFile = path.join(dir, 'prior-proof.json');
+      const proof = readRecord(proofFile), active = readRecord(activeFile);
+      const same = active?.transactionId === request.transactionId;
+      const original = readRecord(file);
+      const previous = original || (same ? active : null);
+      if (!previous && !request.reconcileOnly) this.onState(request, 'preparing');
+      const unresolvedText = previous?.status === 'submitting' && !identity.attachments;
+      const checkOwner = async () => {
+        let account;
+        try { account = await this.verifyAccount(); }
+        catch { throw fail('saved_send_account_unavailable'); }
+        if (account !== request.accountKey || (ui?.sameSession && !ui.sameSession())) {
+          throw fail('saved_send_account_mismatch');
+        }
+      };
+      const readSource = async () => {
+        const envelope = await this.readHistory(request.conversationId);
+        if ((proof || unresolvedText) && envelope.version !== 1) throw fail('saved_send_source_identity_changed');
+        return checkedHistory(envelope, request);
+      };
+      let data = await readSource();
+      if (unresolvedText || (proof && same)) await checkOwner();
+      const unchanged = () => {
+        if (!isDeepStrictEqual(readRecord(activeFile), active) || !isDeepStrictEqual(readRecord(proofFile), proof)
+            || !isDeepStrictEqual(readRecord(file), original)) throw fail('saved_send_uncertain');
+      };
+      unchanged();
+      if (!previous && proof?.priorTransactionId === request.transactionId) throw fail('saved_send_uncertain');
+      if (request.reconcileOnly && !previous) {
+        // Active-first journaling rules out a click only for this exact
+        // transaction. Never open a composer to check an absent receipt.
+        notSent = true;
+        return {version: 1, status: 'not_sent', error: 'saved_send_not_attempted'};
+      }
+      const verifyPrior = () => {
+        try {
+          revalidatePrior(this.directory, request, data, proof, readRecord, acknowledgedMessage);
+        } catch { throw fail(same ? 'saved_send_uncertain' : 'saved_send_uncertain_prior'); }
+      };
       if (previous && Object.keys(identity).some(k => JSON.stringify(previous[k]) !== JSON.stringify(identity[k]))) throw fail("saved_send_transaction_conflict");
       const settle = record => {
         if (!record || record.version !== 1 || record.accountKey !== request.accountKey || record.conversationId !== request.conversationId || !HASH.test(record.transactionId || "") || !HASH.test(record.textHash || "") || !["submitting", "accepted"].includes(record.status)) throw fail("saved_send_invalid_record");
@@ -183,25 +226,65 @@ class SavedSender {
         return record;
       };
       if (previous) {
+        if (unresolvedText || (proof && (same || proof.priorTransactionId === request.transactionId))) {
+          // Never send a durable pending text click through loose settlement.
+          // Recompute from both journals even when a prior check failed or
+          // no in-memory phase or saved proof survived a restart.
+          if (!same) throw fail('saved_send_uncertain');
+          let verified;
+          try {
+            verified = proofFor(this.directory, request, data, readRecord, acknowledgedMessage);
+            if (verified.priorTransactionId !== request.transactionId) throw fail('saved_send_uncertain');
+            rememberProof(this.directory, verified, readRecord, writeRecord);
+          } catch { throw fail('saved_send_uncertain'); }
+          accepted = true;
+          this.onState(request, 'complete');
+          return {version: 1, status: 'accepted', userMessageId: verified.priorMessageId, attachmentIDs: [], replayed: true};
+        }
+        if (!same && previous.status !== 'accepted') throw fail('saved_send_uncertain');
         const done = settle(previous);
         accepted = true;
         return { version: 1, status: "accepted", userMessageId: done.userMessageId, attachmentIDs: done.attachmentIDs || [], replayed: true };
       }
-      const active = readRecord(activeFile);
-      if (active) settle(active); // An unresolved prior attempt blocks new sends to this chat.
+      // Do not let ordinary settlement choose a new ID by text or write
+      // acceptance before the final source read. A different transaction
+      // cannot turn a pending click into a receipt by itself.
+      if (proof) verifyPrior();
+      else if (active?.status === 'submitting') throw fail('saved_send_uncertain_prior');
+      else if (active) settle(active);
       checkIdle(data);
       const parentId = data.current_node;
       ui = await this.openConversation(request.conversationId, request.text, request.attachments || []);
       await ui.prepare(request.text);
-      data = checkedHistory(await this.readHistory(request.conversationId), request);
+      data = await readSource();
       checkIdle(data);
       if (data.current_node !== parentId) throw fail("saved_send_source_changed");
-      const record = { ...identity, parentId, status: "submitting", createdAt: new Date().toISOString() };
+      // History samples the account before fetching the conversation. The
+      // owner can change during that fetch. Recheck after it finishes, then
+      // compare the journals again before the synchronous submission fence.
+      await checkOwner();
+      unchanged();
+      if (proof) {
+        verifyPrior();
+        // No await between the last comparison and the durable click fence.
+        // Finalize A using only its verified ID. A crash before B's complete
+        // fence leaves the proof in place, blocking any changed journals.
+        writeRecord(path.join(dir, active.transactionId + '.json'), {...active, status: 'accepted',
+          userMessageId: proof.priorMessageId, attachmentIDs: []});
+      }
+      let record = { ...identity, parentId, status: "submitting", createdAt: new Date().toISOString() };
       // Write active first: even a crash between these two writes prevents a new
       // transaction from racing a possibly submitted one.
       writeRecord(activeFile, record);
       writeRecord(file, record);
-      try { await ui.submit(request.text); } catch { /* reconcile; no second click */ }
+      if (proof) fs.renameSync(proofFile, path.join(dir, 'verified-' + active.transactionId + '.json'));
+      let result;
+      try { result = await ui.submit(request.text); } catch { /* reconcile; no second click */ }
+      if (result?.outcome === 'click_returned') {
+        record = {...record, submitOutcome: 'click_returned'};
+        writeRecord(file, record);
+        writeRecord(activeFile, record);
+      }
       for (let attempt = 0; attempt < this.attempts; attempt++) {
         try {
           data = checkedHistory(await this.readHistory(request.conversationId), request);
@@ -217,9 +300,9 @@ class SavedSender {
     } finally {
       const close = async () => {
         try { await ui?.close(running => this.onState(request, running ? 'generating' : 'complete')); }
-        finally { this.busy = false; if (!accepted) this.onState(request, 'needs_recovery'); }
+        finally { this.busy = false; if (!accepted) this.onState(request, notSent ? 'not_sent' : 'needs_recovery'); }
       };
-      if (accepted) this.onState(request, 'accepted');
+      if (accepted && ui) this.onState(request, 'accepted');
       // The original receipt is durable. Return it now; keep the generation page
       // alive independently, and retain the sender lock until that page settles.
       if (accepted && ui && this.backgroundClose) void close().catch(() => this.onState(request, 'needs_recovery'));
@@ -232,8 +315,9 @@ async function openSavedConversation(host, id, expectedText, attachments = []) {
   const { BrowserWindow } = require("electron");
   const creating = id === 'new';
   const url = creating ? 'https://chatgpt.com/' : `https://chatgpt.com/c/${id}`;
+  const session = host.view.webContents.session;
   const win = new BrowserWindow({ show: false, width: 1000, height: 900, webPreferences: {
-    session: host.view.webContents.session, nodeIntegration: false, contextIsolation: true, sandbox: true, backgroundThrottling: false,
+    session, nodeIntegration: false, contextIsolation: true, sandbox: true, backgroundThrottling: false,
   } });
   const contents = win.webContents;
   contents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -280,6 +364,7 @@ async function openSavedConversation(host, id, expectedText, attachments = []) {
     throw fail(error.code === "saved_send_existing_draft" ? error.code : diagnostic.challenge ? 'saved_send_challenge' : diagnostic.loginRequired ? 'saved_send_login_required' : "saved_send_composer_unavailable");
   }
   return {
+    sameSession: () => host.view?.webContents?.session === session && contents.session === session,
     async conversationId() { return contents.getURL().match(/^https:\/\/chatgpt\.com\/c\/([a-f0-9-]{36})$/)?.[1] || null; },
     async prepare(text) {
       if (contents.getURL() !== url) throw fail("saved_send_wrong_page");
@@ -333,7 +418,8 @@ async function openSavedConversation(host, id, expectedText, attachments = []) {
         if (!editor || (${readComposerText.toString()})(editor).trim() !== ${JSON.stringify(text.trim())} || !button || button.disabled) return false;
         button.click(); return true;
       })()`);
-      if (!result) throw fail("saved_send_submit_unavailable");
+      if (result !== true) throw fail("saved_send_submit_unavailable");
+      return {outcome: 'click_returned'};
     },
     async close(onGeneration = () => {}) {
       // Keep the page alive while ChatGPT streams. The user-message receipt is
@@ -356,12 +442,45 @@ let sender;
 const sendStates = new Map();
 function recordSendState(request, phase) {
   sendStates.set(`${request.accountKey}:${request.conversationId}`, {version: 1, phase, updatedAt: Date.now()});
-  for (const [key, value] of sendStates) if (Date.now() - value.updatedAt > 10 * 60 * 1000) sendStates.delete(key);
+  for (const [key, value] of sendStates) if (!value.priorRevision && Date.now() - value.updatedAt > 10 * 60 * 1000) sendStates.delete(key);
 }
+async function checkEarlierSend(host, request) {
+  const root = process.env.CODEX_WEB_GPT_SAVED_SEND_DIR;
+  const key = request.accountKey + ':' + request.conversationId;
+  const state = sendStates.get(key);
+  const current = () => !sender?.busy && sendStates.get(key) === state && host.browserInteractionMode() === 'automatic'
+    && (!state || ['needs_recovery', 'not_sent'].includes(state.phase))
+    && (request.action === 'identify_prior' || (state?.priorRevision && state.priorRevision === request.revision))
+    && process.env.CODEX_WEB_GPT_SAVED_SEND_DIR === root && process.env.CODEX_WEB_GPT_SAVED_SEND_ENABLED === '1';
+  try {
+    return await host.withManualOperation('saved receipt check', async () => {
+      try {
+        const result = await require('./prior-receipt.cjs').checkPrior(request, {
+          root, readRecord, writeRecord, acknowledgedMessage, current,
+          verifyAccount: () => readSavedAccount(host),
+          readHistory: id => readSavedHistory(host, {operation: 'conversation', id}),
+        });
+        if (!current()) throw fail('saved_prior_unconfirmed');
+        // Do not let expiry of a newer refusal imply that a pinned click
+        // settled. Only a positive check can publish completion here.
+        if (result.priorMessageId) recordSendState(request, 'complete');
+        else sendStates.set(key, {version: 1, phase: 'needs_recovery', updatedAt: Date.now(), priorRevision: result.revision});
+        return result;
+      } catch {
+        throw fail('saved_prior_unconfirmed');
+      }
+    });
+  } catch {
+    throw fail('saved_prior_unconfirmed');
+  }
+}
+
 function savedSendStatus(host, request) {
   if (host.profile !== 'development' || process.env.CODEX_WEB_GPT_SAVED_SEND_ENABLED !== '1') throw fail('saved_send_disabled');
+  if (request?.action === 'identify_prior' || request?.action === 'verify_prior') return checkEarlierSend(host, request);
   if (!request || !HASH.test(request.accountKey || '') || !UUID.test(request.conversationId || '') || Object.keys(request).some(k => !['accountKey', 'conversationId'].includes(k))) throw fail('saved_send_invalid_request');
   const state = sendStates.get(`${request.accountKey}:${request.conversationId}`);
+  if (state?.priorRevision) return {version: 1, phase: state.phase, updatedAt: state.updatedAt};
   return state && Date.now() - state.updatedAt < 300000 ? state : {version: 1, phase: 'idle', updatedAt: Date.now()};
 }
 async function sendSavedConversation(host, request) {
@@ -369,10 +488,16 @@ async function sendSavedConversation(host, request) {
   validateRequest(request);
   sender ??= new SavedSender({ directory: process.env.CODEX_WEB_GPT_SAVED_SEND_DIR,
     backgroundClose: true, onState: recordSendState,
+    verifyAccount: () => readSavedAccount(host),
     readHistory: id => readSavedHistory(host, { operation: "conversation", id }),
     openConversation: (id, text, attachments) => openSavedConversation(host, id, text, attachments) });
-  try { return await host.withManualOperation("saved conversation send", () => sender.send(request)); }
-  catch (e) { throw fail(/^saved_send_[a-z_]+$/.test(e?.code || "") ? e.code : "saved_send_failed"); }
+  try {
+    const result = await host.withManualOperation("saved conversation send", () => sender.send(request));
+    return {...result, accountKey: request.accountKey, conversationId: request.conversationId, transactionId: request.transactionId};
+  } catch (e) {
+    if (e?.code === 'saved_send_uncertain_prior') return {version: 1, status: 'uncertain', error: e.code};
+    throw fail(/^saved_send_[a-z_]+$/.test(e?.code || "") ? e.code : "saved_send_failed");
+  }
 }
 
 module.exports = { SavedSender, validateRequest, acknowledgedMessage, sendSavedConversation, savedSendStatus, readComposerText, repairableComposerDraft, insertComposerText,

@@ -129,7 +129,7 @@ class BrowserControlServer {
       if (!host) throw new Error("browser host is not ready");
       if (isSavedCreate) {writeJson(response,200,await createSavedConversation(host,body));return;}
       if (isSavedMedia) { writeJson(response, 200, await downloadSavedMedia(host, body)); return; }
-      if (isSavedStatus) { writeJson(response, 200, savedSendStatus(host, body)); return; }
+      if (isSavedStatus) { writeJson(response, 200, await savedSendStatus(host, body)); return; }
       if (isSavedSend) {
         writeJson(response, 200, await sendSavedConversation(host, body));
         return;
