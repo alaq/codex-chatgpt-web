@@ -56,6 +56,29 @@ the transaction for different content is rejected. An unresolved prior attempt
 blocks later sends to that conversation rather than clicking again. Do not delete
 the journal or invent a new transaction to retry an uncertain send.
 
+## Checking an earlier click
+
+The optional boolean `reconcileOnly` checks the exact transaction without opening
+a composer. An absent transaction with no matching active entry yields
+`saved_send_not_attempted` for that request only. Missing history never clears a
+pending click. Accepted and unattempted results echo the request identity.
+
+On the authenticated saved-status route, `identify_prior` pins matching private
+journal copies. `verify_prior` requires that transaction and revision plus a
+unique direct user child on the current branch and a finished answer. Both
+responses include `guardVersion: 1`. A successful check writes a separate
+`prior-proof.json` containing IDs and hashes. It leaves both original journal
+entries intact and submits nothing.
+
+The next explicit send compares that proof with the original journals and fresh
+signed-in history before opening the composer and again after preparation. Only
+the same account, conversation, branch and native message ID can settle the
+earlier transaction. The sender retains the proof alongside the journal when
+the next transaction takes over. Keep the whole private directory together.
+Only text clicks with a recorded `click_returned` outcome qualify. Older
+records without that evidence, attachments and ambiguous results stay blocked
+for this check. Inspect the original conversation and avoid repeating the send.
+
 This is a UI-based pilot: source edits and simultaneous activity can make a send
 uncertain. The Matrix service separately persists the original Matrix event before
 calling this endpoint and restores its source association before mirroring, which
