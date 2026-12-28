@@ -8,6 +8,47 @@ import urllib.request
 from cli import Client
 
 
+def confirm_separate(host, thread, token, text):
+    """Internal adapter only. No descriptor, command-line or HTTP equivalent.
+
+    host must supply the private, authenticated Core confirmation, retained
+    observation and a one-invocation collector channel. The channel checks the
+    live claim again at use. No retry on any exception, including lost reply.
+    """
+    import hashlib
+    import re
+    import time
+
+    def digest(value):
+        return isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value)
+
+    review = host.review_for(thread, token)
+    snapshot = review['snapshot']
+    issued, expires = review['issued'], review['expires']
+    if (not digest(thread) or not digest(review['binding']) or snapshot['thread'] != thread
+            or type(snapshot['guard']) is not int or snapshot['guard'] != 3
+            or type(issued) is not int or type(expires) is not int
+            or not isinstance(text, str) or not text.strip() or len(text.encode()) > 12000
+            or hashlib.sha256(text.encode()).hexdigest() != snapshot['candidate_hash']
+            or not issued <= time.time_ns() // 1_000_000 < expires <= issued + 120000):
+        raise ValueError('Review changed')
+    mode, key = host.confirm_new_only(thread, token, text)
+    if not digest(key) or key == snapshot['active']['transaction']:
+        raise ValueError('Invalid transaction')
+    if mode == 'status_only':
+        return mode, key
+    if mode != 'claimed':
+        raise ValueError('Unconfirmed')
+    # Never feed this transaction to ordinary send, even if the collector
+    # is missing, refused preparation, or the one-shot invocation timed out.
+    host.dispatch_separate(
+        dict(version=1, accountKey=snapshot['account'], conversationId=snapshot['conversation'],
+             text=text, transactionId=key),
+        dict(operation=mode, token=token, issued=issued, expires=expires,
+             transaction=key, binding=review['binding']))
+    return 'status_only', key
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--descriptor', required=True)

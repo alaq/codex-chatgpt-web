@@ -6,6 +6,29 @@ import sys
 import urllib.request
 from cli import Client
 
+
+def reviewed_revision(raw):
+    """Private revisionFor callback. Never trust a revision supplied by the client."""
+    from archive import normalize
+
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError('Ambiguous history object')
+        return result
+
+    def invalid(_):
+        raise ValueError('Invalid history number')
+
+    if not isinstance(raw, str) or len(raw.encode()) > 32 * 1024 * 1024:
+        raise ValueError('Invalid history')
+    data = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid)
+    normalized, _, revision = normalize(data)
+    if normalized['incomplete'] or normalized['is_archived']:
+        raise ValueError('Incomplete history')
+    return revision
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--descriptor', required=True)

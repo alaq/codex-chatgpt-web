@@ -3,7 +3,9 @@
 const families = require('./saved-family.cjs');
 const fs = require("node:fs");
 const {isDeepStrictEqual} = require('node:util');
-const {revalidatePrior, proofFor, rememberProof} = require('./prior-receipt.cjs');
+const {decision, decisionPath, reserve, pinMessage, requireEvidence} = require('./saved-decision.cjs');
+const {separate} = require('./saved-separate.cjs');
+const {revalidatePrior, proofFor, rememberProof, verifiedChild} = require('./prior-receipt.cjs');
 const path = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
 const { readSavedHistory, readSavedAccount } = require("./saved-history.cjs");
@@ -48,13 +50,15 @@ function privateDirectory(dir) {
   const st = fs.lstatSync(dir);
   if (!st.isDirectory() || st.isSymbolicLink() || (st.mode & 0o077) || st.uid !== process.getuid()) throw fail("saved_send_unsafe_state_directory");
 }
-function readRecord(file) {
+function readRecord(file, canonical = false) {
   let st;
   try { st = fs.lstatSync(file); } catch (e) { if (e.code === "ENOENT") return null; throw e; }
   if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || (st.mode & 0o077) || st.uid !== process.getuid() || st.size > 4096) throw fail("saved_send_unsafe_record");
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try {
-    const record = JSON.parse(fs.readFileSync(fd, "utf8"));
+    const bytes = fs.readFileSync(fd);
+    const record = JSON.parse(bytes.toString("utf8"));
+    if (canonical && !bytes.equals(Buffer.from(JSON.stringify(record)))) throw fail('saved_send_invalid_record');
     if (!record || typeof record !== 'object' || Array.isArray(record)) throw fail('saved_send_invalid_record');
     return record;
   } finally { fs.closeSync(fd); }
@@ -154,16 +158,28 @@ function insertComposerText(editor, text) {
 }
 
 class SavedSender {
-  constructor({ directory, readHistory, verifyAccount, openConversation, familyScope, wait = delay, attempts = 20, backgroundClose = false, onState = () => {} }) {
-    Object.assign(this, { directory, readHistory, verifyAccount, openConversation, familyScope, wait, attempts, backgroundClose, onState });
+  constructor({ directory, reviewHost, readHistory, verifyAccount, openConversation, familyScope, wait = delay, attempts = 20, backgroundClose = false, onState = () => {} }) {
+    Object.assign(this, { directory, reviewHost, readHistory, verifyAccount, openConversation, familyScope, wait, attempts, backgroundClose, onState });
     this.busy = false;
+  }
+  // Trusted host use only. The production constructor supplies no reviewHost.
+  async observeSeparate(text) {
+    return separate(this, text, null, {read:file => readRecord(file, true), history:checkedHistory});
+  }
+  async sendSeparate(input) {
+    const request = structuredClone(input);
+    validateRequest(request);
+    if (Object.keys(request).length !== 5 || typeof request.transactionId !== 'string')
+      throw fail('saved_send_invalid_request');
+    return separate(this, request.text, request,
+      {read:file => readRecord(file, true), write:writeRecord, history:checkedHistory, identity:validateRequest});
   }
   async send(request) {
     const identity = validateRequest(request);
     if (!path.isAbsolute(this.directory)) throw fail("saved_send_unsafe_state_directory");
     if (this.busy) throw fail("saved_send_busy");
     this.busy = true;
-    let ui, accepted = false, notSent = false, waitingForAnswer = false;
+    let ui, archived, accepted = false, notSent = false, waitingForAnswer = false;
     try {
       privateDirectory(this.directory);
       const dir = path.join(this.directory, hash(`${request.accountKey}:${request.conversationId}`));
@@ -174,6 +190,14 @@ class SavedSender {
       const same = active?.transactionId === request.transactionId;
       const original = readRecord(file);
       const previous = original || (same ? active : null);
+      archived = decision(dir, request.transactionId, readRecord);
+      // Crash between the separate reservation and publication of B. Never
+      // report a missing B as a proven refusal, or advance the old pointer.
+      const checkDecision = () => {
+        if ((active && !same && decision(dir, active.transactionId, readRecord)) ||
+            !isDeepStrictEqual(archived, decision(dir, request.transactionId, readRecord)))
+          throw fail('saved_send_uncertain');
+      };
       if (!previous && !request.reconcileOnly) this.onState(request, 'preparing');
       if (same && !isDeepStrictEqual(active.family, previous.family)) throw fail('saved_send_uncertain');
       if (previous && !isDeepStrictEqual(previous.family, identity.family)) throw fail('saved_send_transaction_conflict');
@@ -206,6 +230,22 @@ class SavedSender {
             || !isDeepStrictEqual(readRecord(file), original)) throw fail('saved_send_uncertain');
       };
       unchanged();
+      checkDecision();
+      if (archived) {
+        // A late A must independently pass the original guard. Do not set
+        // B's phase, replace the active pointer or publish A as B's proof.
+        requireEvidence(request.reconcileOnly === true && !identity.family && !identity.attachments &&
+          previous?.textHash === identity.textHash && previous.accountKey === identity.accountKey &&
+          previous.conversationId === identity.conversationId && previous.submitOutcome === 'click_returned' &&
+          previous.status === 'submitting');
+        let late;
+        try { late = verifiedChild(data, previous, acknowledgedMessage, false); }
+        catch { throw fail('saved_send_uncertain'); }
+        pinMessage(dir, previous.transactionId, previous.transactionId, late.priorMessageId, readRecord);
+        reserve(path.join(dir, 'late-' + previous.transactionId + '.json'),
+          {revision:hash(JSON.stringify(previous)), ...late}, readRecord);
+        return {version:1, status:'accepted', userMessageId:late.priorMessageId, attachmentIDs:[], replayed:true};
+      }
       if (!previous && proof?.priorTransactionId === request.transactionId) throw fail('saved_send_uncertain');
       if (request.reconcileOnly && !previous) {
         // Active-first journaling rules out a click only for this exact
@@ -231,11 +271,21 @@ class SavedSender {
         const receipt = readRecord(path.join(dir, `${record.transactionId}.json`));
         if (receipt?.status === "accepted") {
           if (!isDeepStrictEqual(receipt.family, record.family) || ["version", "accountKey", "conversationId", "transactionId", "textHash", "parentId", "attachmentHash"].some(k => receipt[k] !== record[k]) || !UUID.test(receipt.userMessageId || "")) throw fail("saved_send_invalid_record");
+          requireEvidence(isDeepStrictEqual(readRecord(activeFile), record));
           writeRecord(activeFile, receipt);
           return receipt;
         }
         const id = acknowledgedMessage(data, record);
         if (!id) throw fail("saved_send_uncertain");
+        // Another process can still be polling the original direct click.
+        // It must win the same exclusive decision before writing acceptance.
+        if (record.submitOutcome === 'click_returned' && !record.attachments) {
+          requireEvidence(isDeepStrictEqual(readRecord(activeFile), record) &&
+            isDeepStrictEqual(receipt, record) && readRecord(proofFile) === null);
+          requireEvidence(reserve(decisionPath(dir, record.transactionId), {
+            kind:'verified', revision:hash(JSON.stringify(record)), userMessageId:id
+          }, readRecord));
+        }
         const sourceMessage = Object.values(data.mapping).find(n => n.message?.id === id)?.message;
         record = { ...record, status: "accepted", userMessageId: id, attachmentIDs: (sourceMessage?.metadata?.attachments || []).map(a => a.id) };
         writeRecord(path.join(dir, `${record.transactionId}.json`), record);
@@ -371,7 +421,7 @@ class SavedSender {
             this.onState(request, running ? 'generating' : waitingForAnswer ? 'accepted' : 'complete');
           });
         }
-        finally { this.busy = false; if (!accepted) this.onState(request, notSent ? 'not_sent' : 'needs_recovery'); }
+        finally { this.busy = false; if (!accepted && !archived) this.onState(request, notSent ? 'not_sent' : 'needs_recovery'); }
       };
       if (accepted && ui) this.onState(request, 'accepted');
       // The original receipt is durable. Return it now; keep the generation page
@@ -449,7 +499,49 @@ async function openSavedConversation(host, id, expectedText, attachments = []) {
         (${readComposerText.toString()})(editor) === ${JSON.stringify(text)};
     })()`;
   }
+  // Return the result of the same exact check in both the preflight and
+  // click tasks. No trim, attachment, temporary chat or ambiguous button.
+  function separateCheck(action, text) {
+    return `(() => {
+      if (location.href !== ${JSON.stringify(url)} ||
+          document.querySelector('[data-testid="stop-button"], [data-testid="temporary-chat-indicator"], [data-testid="temporary-chat-banner"]'))
+        return false;
+      const editors = document.querySelectorAll('#prompt-textarea');
+      const editor = editors[0], form = editor?.closest('form');
+      if (editors.length !== 1 || !form || editor.disabled || editor.readOnly ||
+          !(editor.isContentEditable || editor.tagName === 'TEXTAREA') ||
+          form.querySelector('[role="group"][aria-label], [data-testid*="attachment"]') ||
+          Array.from(form.querySelectorAll('input[type="file"]')).some(i => i.files?.length)) return false;
+      const actual = (${readComposerText.toString()})(editor);
+      if (${action === 'inspect'}) return actual === '' || actual === ${JSON.stringify(text)};
+      if (${action === 'prepare'}) {
+        if (actual === ${JSON.stringify(text)}) return true;
+        if (actual !== '') return false;
+        return (${insertComposerText.toString()})(editor, ${JSON.stringify(text)});
+      }
+      const buttons = document.querySelectorAll('button[data-testid="send-button"]');
+      const button = buttons[0];
+      if (actual !== ${JSON.stringify(text)} || buttons.length !== 1 || button.disabled ||
+          button.closest('form') !== form || !button.getClientRects().length ||
+          button.closest('[inert],[aria-disabled="true"],[aria-hidden="true"]')) return false;
+      if (${action === 'submit'}) button.click();
+      return true;
+    })()`;
+  }
   return {
+    verifySeparate: (prepared, text) => contents.executeJavaScript(separateCheck(prepared ? 'ready' : 'inspect', text)),
+    async prepareSeparate(text) {
+      if (await contents.executeJavaScript(separateCheck('prepare', text)) !== true) throw fail('saved_send_draft_mismatch');
+      for (let i = 0; i < 40; i++) {
+        if (await contents.executeJavaScript(separateCheck('ready', text)) === true) return;
+        await delay(100);
+      }
+      throw fail('saved_send_draft_mismatch');
+    },
+    async submitSeparate(text) {
+      if (await contents.executeJavaScript(separateCheck('submit', text)) !== true) throw fail('saved_send_uncertain');
+      return {outcome:'click_returned'};
+    },
     contents, familyMenu: families.menu(contents, url),
     readFamily: () => contents.executeJavaScript('(' + families.panel.toString() + ')(...' +
       JSON.stringify([url, 'read']) + ')'),

@@ -1,5 +1,6 @@
 // Only the signed-in source can identify the earlier click. Persist a
 // separate proof without changing either original journal during the check.
+const {pinVerified, checkNext} = require('./saved-decision.cjs');
 const {validFamily} = require('./saved-family.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -28,6 +29,7 @@ function pinnedRecord(root, target, readRecord) {
     && !record.error && !record.userMessageId && typeof record.createdAt === 'string'
     && Number.isFinite(Date.parse(record.createdAt)));
   requireProof(isDeepStrictEqual(record, readRecord(path.join(dir, record.transactionId + '.json'))));
+  checkNext(dir, record, readRecord);
   return record;
 }
 
@@ -125,9 +127,14 @@ function revalidatePrior(root, target, data, proof, readRecord, acknowledgedMess
 // same proof as an explicit check, even across a fresh sender process.
 function rememberProof(root, proof, readRecord, writeRecord) {
   const file = path.join(root, digest(proof.accountKey + ':' + proof.conversationId), 'prior-proof.json');
+  const record = pinnedRecord(root, proof, readRecord);
+  requireProof(record.transactionId === proof.priorTransactionId && digest(JSON.stringify(record)) === proof.revision);
   const previous = readRecord(file);
   if (previous !== null) requireProof(sameProof(previous, proof));
-  if (!isDeepStrictEqual(previous, proof)) writeRecord(file, proof);
+  if (!isDeepStrictEqual(previous, proof)) {
+    pinVerified(path.dirname(file), record, proof, readRecord);
+    writeRecord(file, proof);
+  }
 }
 
 async function checkPrior(request, {root, readRecord, writeRecord, readHistory, verifyAccount, acknowledgedMessage, current, familyScope}) {
@@ -150,4 +157,4 @@ async function checkPrior(request, {root, readRecord, writeRecord, readHistory, 
   return {...pin, priorMessageId: proof.priorMessageId};
 }
 
-module.exports = {checkPrior, revalidatePrior, proofFor, rememberProof};
+module.exports = {verifiedChild, checkPrior, revalidatePrior, proofFor, rememberProof};
