@@ -1,5 +1,6 @@
 // Only the signed-in source can identify the earlier click. Persist a
 // separate proof without changing either original journal during the check.
+const {pinVerified, checkNext, decision} = require('./saved-decision.cjs');
 const {validFamily} = require('./saved-family.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -28,6 +29,8 @@ function pinnedRecord(root, target, readRecord) {
     && !record.error && !record.userMessageId && typeof record.createdAt === 'string'
     && Number.isFinite(Date.parse(record.createdAt)));
   requireProof(isDeepStrictEqual(record, readRecord(path.join(dir, record.transactionId + '.json'))));
+  requireProof(!decision(dir, record.transactionId, readRecord));
+  checkNext(dir, record, readRecord);
   return record;
 }
 
@@ -45,7 +48,27 @@ function finishedAnswer(head) {
     && head.end_turn === true && head.metadata?.is_complete !== false;
 }
 
+// A unique child in one page proves nothing about the omitted branches.
+// Missing flags are normal for legacy complete graphs. Malformed explicit
+// completeness flags and any active continuation cursor fail closed.
+function completeHistory(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  for (const key of ['has_more','hasMore','has_next_page','hasNextPage','has_more_nodes',
+    'truncated','is_truncated','isTruncated','partial','is_partial','isPartial','incomplete']) {
+    if (Object.hasOwn(data, key) && data[key] !== false) return false;
+  }
+  for (const key of ['is_complete','isComplete','complete']) {
+    if (Object.hasOwn(data, key) && data[key] !== true) return false;
+  }
+  for (const key of ['next_cursor','nextCursor','next_page','nextPage','next',
+    'next_page_token','nextPageToken','continuation_token','continuationToken']) {
+    if (data[key] != null && data[key] !== '') return false;
+  }
+  return data.pagination == null && data.page_info == null && data.pageInfo == null;
+}
+
 function verifiedChild(data, record, acknowledgedMessage, allowPending) {
+  requireProof(completeHistory(data));
   // Acceptance needs a unique visible user child on the current branch.
   // Releasing a prior click for another submission also needs a finished answer.
   requireProof((data.conversation_id || data.id) === record.conversationId
@@ -125,9 +148,14 @@ function revalidatePrior(root, target, data, proof, readRecord, acknowledgedMess
 // same proof as an explicit check, even across a fresh sender process.
 function rememberProof(root, proof, readRecord, writeRecord) {
   const file = path.join(root, digest(proof.accountKey + ':' + proof.conversationId), 'prior-proof.json');
+  const record = pinnedRecord(root, proof, readRecord);
+  requireProof(record.transactionId === proof.priorTransactionId && digest(JSON.stringify(record)) === proof.revision);
   const previous = readRecord(file);
   if (previous !== null) requireProof(sameProof(previous, proof));
-  if (!isDeepStrictEqual(previous, proof)) writeRecord(file, proof);
+  if (!isDeepStrictEqual(previous, proof)) {
+    pinVerified(path.dirname(file), record, proof, readRecord);
+    writeRecord(file, proof);
+  }
 }
 
 async function checkPrior(request, {root, readRecord, writeRecord, readHistory, verifyAccount, acknowledgedMessage, current, familyScope}) {
@@ -142,7 +170,7 @@ async function checkPrior(request, {root, readRecord, writeRecord, readHistory, 
   if (identify) return pin;
   requireProof(request.priorTransactionId === pin.priorTransactionId && request.revision === pin.revision);
   const result = await readHistory(conversationId);
-  requireProof(result.version === 1 && result.accountKey === accountKey && await verifyAccount() === accountKey);
+  requireProof(completeHistory(result) && result.version === 1 && result.accountKey === accountKey && await verifyAccount() === accountKey);
   const proof = proofFor(root, target, JSON.parse(result.raw), readRecord, acknowledgedMessage);
   requireProof(current() && proof.revision === pin.revision && proof.priorTransactionId === pin.priorTransactionId);
   if (record.family) requireProof(familyScope(target) === record.family.scope);
@@ -150,4 +178,4 @@ async function checkPrior(request, {root, readRecord, writeRecord, readHistory, 
   return {...pin, priorMessageId: proof.priorMessageId};
 }
 
-module.exports = {checkPrior, revalidatePrior, proofFor, rememberProof};
+module.exports = {completeHistory, verifiedChild, checkPrior, revalidatePrior, proofFor, rememberProof};
