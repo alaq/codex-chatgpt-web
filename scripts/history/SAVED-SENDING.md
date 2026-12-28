@@ -100,3 +100,33 @@ the earlier outer-editor-only implementation. Fresh insertion of the original
 multiline request was also verified in the live ChatGPT composer.
 live source acceptance, idempotent replay, and a Matrix-originated continuation of
 the same saved conversation were verified on September 11, 2026.
+
+## Model menu evidence and limits
+
+The saved sender still has no model parameter. The following read-only
+observation came from a fresh, unsent web composer. It establishes only
+how that menu displays a choice. See the [synthetic fixture](../../tests/composer-family-menu.test.ts).
+
+* The visible form button named `Select ChatGPT model` opened a menu
+  linked by `aria-controls`. The first panel showed a summary and a
+  `Power` control. Its `Select model` row opened the family panel.
+* In the first panel, radio rows in the other panel already had nonzero
+  layout boxes and a checked state. Only after opening the family panel
+  did the radio rows receive hit tests at their centers. The original
+  summary and power controls then stopped receiving those hit tests.
+* The summary showed a specific family and level while the sole checked
+  `menuitemradio` was `Default`. The summary alone cannot establish
+  an explicit family selection. An older-models submenu is a separate
+  control. No availability, entitlement or reply model follows from a label.
+
+Run `bun test tests/composer-family-menu.test.ts tests/chatgpt-session.test.ts`
+with the repository dependencies installed. The fixture has no click,
+keyboard, history, account or send path. It is outside the runtime.
+
+A saved-chat implementation still needs visible evidence of the exact
+active account and workspace, a bound saved conversation, and a clear
+statement of where a change persists. On an authorized disposable chat,
+verify enabled choices, the checked family after reopening the menu and
+chat, and an unchanged fresh composer. Stop before any change if the
+scope is unclear. Recheck identity and selection before explicit send.
+Receipt lookups must leave the composer and selection untouched.
