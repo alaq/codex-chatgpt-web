@@ -17,14 +17,17 @@ from test_archive import conversation, envelope, node, fingerprint, ID, KEY
 
 
 class BridgeFeedTests(unittest.TestCase):
+    def progress(self, data):
+        with self.assertRaisesRegex(ValueError, 'still generating'):
+            self.archive.ingest(envelope(data), progress=True)
+
     def test_progress_has_only_finished_messages_and_completed_archive_wins(self):
-        from bridge_progress import record_progress
         data=conversation();data['conversation_origin']='tpp';self.archive.ingest(envelope(data))
         data['mapping']['u2']=node('u2','user','New request','a')
         data['mapping']['partial']=node('partial','assistant','UNFINISHED DO NOT MIRROR','u2')
         data['mapping']['partial']['message']['status']='in_progress'
         data['current_node']='partial';data['update_time']=3000
-        record_progress(self.root,envelope(data))
+        self.progress(data)
         feed=read_feed(self.root)['conversations'][0]
         self.assertEqual(feed['kind'],'work');self.assertTrue(feed['running']);self.assertEqual(len(feed['messages']),3)
         self.assertNotIn('UNFINISHED',json.dumps(feed))
@@ -78,7 +81,6 @@ class BridgeFeedTests(unittest.TestCase):
         self.assertEqual(ids, allowed)
 
     def test_progress_limit_is_applied_before_transcript_decode(self):
-        from bridge_progress import record_progress
         paths = []
         for index in range(12):
             data = conversation()
@@ -89,7 +91,7 @@ class BridgeFeedTests(unittest.TestCase):
             data['mapping']['partial'] = node('partial', 'assistant', 'unfinished', 'a')
             data['mapping']['partial']['message']['status'] = 'in_progress'
             data['current_node'] = 'partial'
-            record_progress(self.root, envelope(data))
+            self.progress(data)
             path = self.root / 'bridge-progress' / f'{cid}.json'
             os.utime(path, (1000 + index, 1000 + index))
             paths.append(path)
@@ -101,7 +103,6 @@ class BridgeFeedTests(unittest.TestCase):
         self.assertEqual(len(feed), 10)
 
     def test_progress_allowlist_is_applied_before_transcript_decode(self):
-        from bridge_progress import record_progress
         allowed = '00000000-0000-4000-8000-000000000000'
         for index in range(12):
             data = conversation()
@@ -112,14 +113,13 @@ class BridgeFeedTests(unittest.TestCase):
             data['mapping']['partial'] = node('partial', 'assistant', 'unfinished', 'a')
             data['mapping']['partial']['message']['status'] = 'in_progress'
             data['current_node'] = 'partial'
-            record_progress(self.root, envelope(data))
+            self.progress(data)
             if cid != allowed:
                 (self.root / 'bridge-progress' / f'{cid}.json').write_text('excluded malformed progress')
         feed = read_feed(self.root, 10, [allowed])['conversations']
         self.assertEqual([item['id'] for item in feed], [allowed])
 
     def test_running_progress_can_displace_an_older_completed_candidate(self):
-        from bridge_progress import record_progress
         active = conversation()
         active['update_time'] = 1
         self.archive.ingest(envelope(active))
@@ -132,7 +132,7 @@ class BridgeFeedTests(unittest.TestCase):
         active['mapping']['partial']['message']['status'] = 'in_progress'
         active['current_node'] = 'partial'
         active['update_time'] = 2
-        record_progress(self.root, envelope(active))
+        self.progress(active)
         feed = read_feed(self.root, max_conversations=10)['conversations']
         self.assertEqual(len(feed), 10)
         self.assertIn(ID, [item['id'] for item in feed])

@@ -68,9 +68,6 @@ class Client:
             raise RuntimeError('Local history request failed or timed out') from None
         if result.get('version') != 1 or not isinstance(result.get('raw'), str):
             raise ValueError('Invalid history response envelope')
-        if self.progress_root and body.get('operation')=='conversation':
-            from bridge_progress import record_progress
-            record_progress(self.progress_root,result)
         return result
 
 
@@ -120,7 +117,8 @@ def main():
                 if len(args.id)>10:
                     raise ValueError('Capture accepts at most ten explicit conversation IDs')
                 client=Client(args.descriptor)
-                result={'captured':[archive.ingest(client({'operation':'conversation','id':cid})) for cid in dict.fromkeys(args.id)]}
+                result={'captured':[archive.ingest(client({'operation':'conversation','id':cid}), expected_id=cid)
+                                    for cid in dict.fromkeys(args.id)]}
                 result['transcripts_written']=archive.render()
             elif args.command=='review':
                 rows=review(archive,args.vault)
