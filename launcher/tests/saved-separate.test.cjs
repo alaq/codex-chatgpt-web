@@ -11,11 +11,18 @@ function unchanged(f) {
   assert.equal(f.read(f.b.transactionId), null);
   assert.equal(f.clicks, 0);
 }
-test('observation is read only and contains no text, no ordinary override or production capability', async t => {
+test('review adds only the immutable click digest, no text, override or production capability', async t => {
   const f = fixture(t);
   const before = fs.readdirSync(f.journal);
+  const originals = before.map(name => fs.readFileSync(f.file(name.slice(0,-5))));
   const observed = await f.review();
-  assert.deepEqual(fs.readdirSync(f.journal), before);
+  const name = 'decision-' + f.scope.prior;
+  assert.deepEqual(fs.readdirSync(f.journal).sort(), [...before, name + '.json'].sort());
+  assert.deepEqual(f.read(name), {kind:'reviewed', click:evidence(f.click)});
+  const inode = fs.statSync(f.file(name)).ino;
+  assert.deepEqual(await f.review(), observed);
+  assert.equal(fs.statSync(f.file(name)).ino, inode);
+  assert.deepEqual(before.map(name => fs.readFileSync(f.file(name.slice(0,-5)))), originals);
   assert.equal(f.prepares, 0);
   unchanged(f);
   const s = observed.snapshot;
@@ -347,4 +354,172 @@ test('even a changed graph cannot assign B’s native ID to a late A', async t =
   await assert.rejects(f.lookup(f.a),/uncertain/);
   assert.equal(f.read('late-' + f.scope.prior),null);
   assert.equal(f.clicks,1);
+});
+
+function evidence(a) {
+  return {version:1, accountKey:a.accountKey, conversationId:a.conversationId, transactionId:a.transactionId,
+    textHash:a.textHash, revision:hash(JSON.stringify(a)), pairDigest:hash(JSON.stringify([a,a]))};
+}
+
+function genuineOriginal(f) {
+  const root = f.graph.mapping[f.parent];
+  root.children = [];
+  f.graph.mapping = {[f.parent]:root};
+  const user = f.node('user',f.a.text,f.parent);
+  f.node('assistant','Original answer',user);
+  return user;
+}
+
+function verifyOriginal(f) {
+  const {checkPrior} = require('../electron/prior-receipt.cjs');
+  const {readRecord, acknowledgedMessage} = require('../electron/saved-send.cjs');
+  return checkPrior({accountKey:f.scope.account, conversationId:f.scope.conversation, action:'verify_prior',
+    priorTransactionId:f.scope.prior, revision:f.scope.revision},
+    {...f.opts,root:f.dir,current:() => true, readRecord, writeRecord, acknowledgedMessage});
+}
+
+test('an unclaimed review pins both original records across replacement and restart', async t => {
+  const f = fixture(t);
+  await f.review();
+  const before = f.opens;
+  const user = f.node('user',f.a.text,f.head);
+  f.node('assistant','Unrelated answer',user);
+  await assert.rejects(f.lookup(f.a));
+  const replacement = {...f.click,parentId:f.head};
+  for (const file of ['active', f.scope.prior]) writeRecord(f.file(file), replacement);
+  f.scope.revision = hash(JSON.stringify(replacement));
+  await assert.rejects(f.lookup(f.a));
+  await assert.rejects(verifyOriginal(f));
+  await assert.rejects(f.review());
+  assert.equal(f.read('prior-proof'),null);
+  assert.equal(f.read('review-result-' + f.scope.prior),null);
+  assert.equal(f.opens,before);
+  for (const file of ['active', f.scope.prior]) writeRecord(f.file(file), f.click);
+  const id = genuineOriginal(f);
+  const receipt = await f.lookup(f.a);
+  assert.equal(receipt.userMessageId,id);
+  assert.deepEqual(receipt.clickEvidence,evidence(f.click));
+  unchanged(f);
+});
+
+test('a status reader that started before review must still pass the original fence', async t => {
+  const f = fixture(t);
+  const waiting = Promise.withResolvers(), release = Promise.withResolvers();
+  const sender = new SavedSender({...f.opts,readHistory:async () => {
+    waiting.resolve();
+    await release.promise;
+    return f.opts.readHistory();
+  }});
+  const pending = sender.send({...f.a,reconcileOnly:true});
+  await waiting.promise;
+  try {
+    await f.review();
+    const user = f.node('user',f.a.text,f.head);
+    f.node('assistant','Different answer',user);
+    const other = {...f.click,parentId:f.head};
+    for (const key of ['active',f.scope.prior]) writeRecord(f.file(key),other);
+  } finally { release.resolve(); }
+  await assert.rejects(pending);
+  assert.equal(f.read('prior-proof'),null);
+  assert.equal(f.clicks,0);
+});
+
+test('a missing first observation cannot authorize a separate click', async t => {
+  const f = fixture(t);
+  await f.review();
+  fs.unlinkSync(f.file('decision-' + f.scope.prior));
+  await assert.rejects(f.send());
+  unchanged(f);
+});
+
+for (const [flag,value] of Object.entries({has_more:true,truncated:true,is_complete:false,
+  next_cursor:'page2',pagination:{has_more:true},partial:true})) {
+  test('no proof or ordinary admission from ' + flag + ', exact A can recover', async t => {
+    const f = fixture(t);
+    await f.review();
+    const id = genuineOriginal(f);
+    f.graph[flag] = value;
+    const files = fs.readdirSync(f.journal);
+    await assert.rejects(verifyOriginal(f));
+    await assert.rejects(f.lookup(f.a));
+    await assert.rejects(f.sender().send(f.b));
+    assert.deepEqual(fs.readdirSync(f.journal),files);
+    unchanged(f);
+    delete f.graph[flag];
+    assert.equal((await verifyOriginal(f)).priorMessageId,id);
+    f.graph[flag] = value;
+    await assert.rejects(f.sender().send(f.b));
+    assert.equal(f.read(f.b.transactionId), null);
+    delete f.graph[flag];
+    const result = await f.lookup(f.a);
+    assert.deepEqual(result.clickEvidence,evidence(f.click));
+    assert.equal(result.userMessageId,id);
+    unchanged(f);
+  });
+
+  test('no late A or B settlement from ' + flag + ', both recover without replay', async t => {
+    const f = fixture(t);
+    await f.review();
+    await f.send();
+    const b = f.read('active');
+    const bId = f.node('user',f.b.text,f.head);
+    f.node('assistant','B answer',bId);
+    for (const [request,original] of [[f.b,b],[f.a,f.click]]) {
+      const id = request === f.b ? bId : genuineOriginal(f);
+      const before = fs.readdirSync(f.journal);
+      f.graph[flag] = value;
+      await assert.rejects(f.lookup(request));
+      assert.deepEqual(fs.readdirSync(f.journal),before);
+      delete f.graph[flag];
+      const result = await f.lookup(request);
+      assert.equal(result.userMessageId,id);
+      assert.deepEqual(result.clickEvidence,evidence(original));
+    }
+    assert.deepEqual(f.read(f.scope.prior),f.click);
+    assert.equal(f.clicks,1);
+  });
+}
+
+test('final read of an ordinary follow-up cannot advance A on a partial result', async t => {
+  const f = fixture(t);
+  await f.review();
+  const id = genuineOriginal(f);
+  await verifyOriginal(f);
+  f.opts.openConversation = async () => ({
+    prepare:async () => {f.graph.truncated = true;},
+    submit:async () => {f.clicks++;}, close:async () => {}
+  });
+  await assert.rejects(f.sender().send(f.b));
+  unchanged(f);
+  delete f.graph.truncated;
+  f.opts.openConversation = async () => ({
+    prepare:async () => {},
+    submit:async text => {f.clicks++; f.node('user',text,f.graph.current_node); return {outcome:'click_returned'};},
+    close:async () => {}
+  });
+  assert.equal((await f.sender().send(f.b)).status,'accepted');
+  const old = await f.lookup(f.a);
+  assert.equal(old.userMessageId,id);
+  assert.deepEqual(old.clickEvidence,evidence(f.click));
+  assert.equal(f.clicks,1);
+});
+
+test('a complete-looking graph cannot override a partial history envelope', async t => {
+  const f = fixture(t);
+  const read = f.opts.readHistory;
+  const incomplete = async () => ({...await read(), hasNextPage:true});
+  f.opts.readHistory = incomplete;
+  await assert.rejects(f.review());
+  assert.equal(f.read('decision-' + f.scope.prior), null);
+  f.opts.readHistory = read;
+  await f.review();
+  const id = genuineOriginal(f);
+  f.opts.readHistory = incomplete;
+  await assert.rejects(verifyOriginal(f));
+  await assert.rejects(f.lookup(f.a));
+  assert.equal(f.read('review-result-' + f.scope.prior), null);
+  assert.equal(f.read('prior-proof'), null);
+  f.opts.readHistory = read;
+  assert.equal((await f.lookup(f.a)).userMessageId, id);
+  unchanged(f);
 });

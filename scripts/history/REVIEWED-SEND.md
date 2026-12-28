@@ -42,9 +42,30 @@ a later answer, an idle browser, or elapsed time as evidence that A was not sent
 
 ## Recovery
 
-An exclusive decision file prevents an in-flight direct receipt, a positive
-guard-2 proof and a separate claim from independently advancing the same click.
-This adds a small durable decision for verified plain returned clicks. The
+Before returning a successful observation, the collector exclusively reserves
+`decision-<A>.json` with the original click identity and digests, without draft
+text. Repeating that observation requires identical evidence. Neither original
+journal is rewritten. A direct sender must win this same slot to accept a
+click. After review, a verified guard-2 proof and a separate claim compete for
+one exclusive `review-result-<A>.json`. A changed pair cannot replace the
+reviewed parent. Never delete either commitment or reuse an old review from
+a version without the first commitment.
+
+For a verified plain returned click the private accepted result includes
+`clickEvidence` version 1. Core must match `accountKey`, `conversationId` and
+`transactionId` against the enclosing receipt and effective provider operation.
+Match `textHash`, `revision` and `pairDigest` to the original click's
+`text_digest`, `revision` and `pair_digest`. The latter two are SHA-256 of
+the collector's JSON.stringify of the submitting record and of the matching
+pair in order. Bind the verified native `userMessageId` to this result.
+Recheck the first reviewed evidence under the final Core settlement lock,
+including responses started before review. Missing, legacy or conflicting
+evidence for a reviewed transaction must leave it unresolved. B needs its
+own identity. Keep this proof private. No local file can protect against
+replacement of the entire journal directory.
+
+Explicitly partial or paginated history cannot establish acceptance or
+admit a follow-up. Repeat only the status check with complete evidence. The
 separate decision stores A's complete original record, B's pre-click identity
 and digests. The original transaction stays unchanged. B's own file and active
 pointer must both be durable before the single click. Even a returned click

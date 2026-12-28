@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {createHash} = require('node:crypto');
 const {isDeepStrictEqual: equal} = require('node:util');
-const {requireEvidence: check, reserve, decisionPath} = require('./saved-decision.cjs');
+const {requireEvidence: check, reserve, decisionPath, outcomePath, checkReview, reviewPin} = require('./saved-decision.cjs');
 
 const hash = s => createHash('sha256').update(s).digest('hex');
 const digest = v => hash(JSON.stringify(v));
@@ -81,15 +81,16 @@ function graph(data, s, a, text) {
     Number.isFinite(answer.create_time) && answer.create_time * 1000 > Date.parse(a.createdAt));
 }
 
-function original(dir, s, read) {
+function original(dir, s, read, pinned = false) {
   const a = read(path.join(dir, 'active.json'));
   check(shape(a, 'version accountKey conversationId transactionId parentId status textHash createdAt submitOutcome') &&
     a.version === 1 && a.accountKey === s.account && a.conversationId === s.conversation &&
     a.transactionId === s.prior && a.status === 'submitting' && a.submitOutcome === 'click_returned' &&
     uuid(a.parentId) && typeof a.createdAt === 'string' && new Date(a.createdAt).toISOString() === a.createdAt &&
     hash(s.originalText) === a.textHash && digest(a) === s.revision &&
-    equal(a, read(path.join(dir, s.prior + '.json'))) && !read(path.join(dir, 'prior-proof.json')) &&
-    !read(decisionPath(dir, s.prior)) && !read(path.join(dir, 'verified-' + s.prior + '.json')));
+    digest(read(path.join(dir, s.prior + '.json'))) === s.revision && !read(path.join(dir, 'prior-proof.json')) &&
+    !read(outcomePath(dir, s.prior)) && !read(path.join(dir, 'verified-' + s.prior + '.json')));
+  checkReview(dir, a, read, pinned);
   // A crash or a concurrent producer may have left an orphan transaction.
   let count = 0;
   const names = fs.opendirSync(dir);
@@ -98,8 +99,11 @@ function original(dir, s, read) {
       check(++count <= 10000);
       const name = entry.name;
       if (name === 'active.json' || name === s.prior + '.json' || /^verified-[0-9a-f]{64}\.json$/.test(name)) continue;
-      if (/^decision-[0-9a-f]{64}\.json$/.test(name)) {
-        check(read(path.join(dir, name))?.kind === 'verified');
+      if (name === 'decision-' + s.prior + '.json') continue;
+      if (/^(decision|review-result)-[0-9a-f]{64}\.json$/.test(name)) {
+        const other = read(path.join(dir, name));
+        check(other?.kind === 'verified' || (other?.kind === 'reviewed' &&
+          read(outcomePath(dir, other.click.transactionId))?.kind === 'verified'));
         continue;
       }
       check(/^[0-9a-f]{64}\.json$/.test(name));
@@ -137,7 +141,7 @@ async function separate(sender, text, request, io) {
       return [st.dev, st.ino];
     });
     const pinnedDirectories = directories();
-    const a = original(dir, s, io.read);
+    const a = original(dir, s, io.read, !!request);
     const c = request ? claimed(host, request, Date.now()) : null;
     if (c) check(c.transaction !== s.prior && request.accountKey === s.account &&
       request.conversationId === s.conversation && !io.read(decisionPath(dir, c.transaction)));
@@ -158,7 +162,7 @@ async function separate(sender, text, request, io) {
       check(await host.revisionFor(page.raw) === s.source_revision);
       check(await sender.verifyAccount() === s.account);
       current();
-      check(equal(original(dir, s, io.read), a));
+      check(equal(original(dir, s, io.read, !!request), a));
       const result = observation(s, a, data, page.raw);
       if (c) check(result.binding === c.binding);
       return result;
@@ -167,7 +171,14 @@ async function separate(sender, text, request, io) {
     current();
     ui = await sender.openConversation(s.conversation, text, []);
     const before = await sample(false);
-    if (!c) return before;
+    if (!c) {
+      // No draft, send authority or acceptance. Persist the exact original
+      // evidence before handing a review to Core. Idempotent across owners.
+      reserve(decisionPath(dir, s.prior), reviewPin(a), io.read);
+      current();
+      check(equal(original(dir, s, io.read, true), a));
+      return before;
+    }
     current();
     await ui.prepareSeparate(text);
     await sample(true);
@@ -176,12 +187,13 @@ async function separate(sender, text, request, io) {
     const next = {...io.identity(request), reviewedFrom:s.prior, parentId:final.snapshot.branch_head,
       status:'submitting', createdAt:new Date().toISOString()};
     const claim = {kind:'separate', original:a, next, binding:c.binding, tokenHash:hash(c.token)};
-    const fence = decisionPath(dir, s.prior);
+    const fence = outcomePath(dir, s.prior);
     const file = path.join(dir, c.transaction + '.json'), active = path.join(dir, 'active.json');
     current();
     check(reserve(fence, claim, io.read));
     check(reserve(file, next, io.read));
     const pinned = record => {
+      checkReview(dir, a, io.read, true);
       check(equal(io.read(fence), claim) && equal(io.read(active), record) &&
         equal(io.read(file), next) && equal(io.read(path.join(dir, s.prior + '.json')), a) &&
         !io.read(path.join(dir, 'prior-proof.json')));

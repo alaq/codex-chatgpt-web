@@ -3,9 +3,9 @@
 const families = require('./saved-family.cjs');
 const fs = require("node:fs");
 const {isDeepStrictEqual} = require('node:util');
-const {decision, decisionPath, reserve, pinMessage, requireEvidence} = require('./saved-decision.cjs');
+const {decision, decisionPath, reserve, pinMessage, requireEvidence, clickEvidence, acceptedEvidence} = require('./saved-decision.cjs');
 const {separate} = require('./saved-separate.cjs');
-const {revalidatePrior, proofFor, rememberProof, verifiedChild} = require('./prior-receipt.cjs');
+const {revalidatePrior, proofFor, rememberProof, verifiedChild, completeHistory} = require('./prior-receipt.cjs');
 const path = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
 const { readSavedHistory, readSavedAccount } = require("./saved-history.cjs");
@@ -76,6 +76,7 @@ function writeRecord(file, record) {
 function checkedHistory(envelope, request) {
   if (envelope.accountKey !== request.accountKey) throw fail("saved_send_account_mismatch");
   const data = JSON.parse(envelope.raw);
+  if (!completeHistory(envelope) || !completeHistory(data)) throw fail('saved_send_uncertain');
   if (request.family && data.id !== undefined && data.id !== request.conversationId) throw fail("saved_send_source_identity_changed");
   if ((data.conversation_id || data.id) !== request.conversationId || !data.mapping || !data.current_node || !data.mapping[data.current_node]) throw fail("saved_send_source_identity_changed");
   return data;
@@ -244,7 +245,8 @@ class SavedSender {
         pinMessage(dir, previous.transactionId, previous.transactionId, late.priorMessageId, readRecord);
         reserve(path.join(dir, 'late-' + previous.transactionId + '.json'),
           {revision:hash(JSON.stringify(previous)), ...late}, readRecord);
-        return {version:1, status:'accepted', userMessageId:late.priorMessageId, attachmentIDs:[], replayed:true};
+        return {version:1, status:'accepted', userMessageId:late.priorMessageId, attachmentIDs:[], replayed:true,
+          clickEvidence:clickEvidence(previous)};
       }
       if (!previous && proof?.priorTransactionId === request.transactionId) throw fail('saved_send_uncertain');
       if (request.reconcileOnly && !previous) {
@@ -302,17 +304,21 @@ class SavedSender {
           try {
             verified = proofFor(this.directory, request, data, readRecord, acknowledgedMessage,
               identity.family ? previous : undefined);
-            if (verified.priorTransactionId !== request.transactionId) throw fail('saved_send_uncertain');
+            if (verified.priorTransactionId !== request.transactionId ||
+                verified.revision !== hash(JSON.stringify(previous))) throw fail('saved_send_uncertain');
             rememberProof(this.directory, verified, readRecord, writeRecord);
           } catch { throw fail('saved_send_uncertain'); }
           accepted = true;
           this.onState(request, verified.pending ? 'accepted' : 'complete');
-          return {version: 1, status: 'accepted', userMessageId: verified.priorMessageId, attachmentIDs: [], replayed: true};
+          return {version: 1, status: 'accepted', userMessageId: verified.priorMessageId, attachmentIDs: [], replayed: true,
+            ...(!identity.family ? {clickEvidence:clickEvidence(previous)} : {})};
         }
         if (!same && previous.status !== 'accepted') throw fail('saved_send_uncertain');
         const done = settle(previous);
+        const evidence = acceptedEvidence(dir, done, readRecord);
         accepted = true;
-        return { version: 1, status: "accepted", userMessageId: done.userMessageId, attachmentIDs: done.attachmentIDs || [], replayed: true };
+        return { version: 1, status: "accepted", userMessageId: done.userMessageId, attachmentIDs: done.attachmentIDs || [], replayed: true,
+          ...evidence };
       }
       // Do not let ordinary settlement choose a new ID by text or write
       // acceptance before the final source read. A different transaction
@@ -405,8 +411,10 @@ class SavedSender {
           }
           data = checkedHistory(await this.readHistory(request.conversationId), request);
           const done = settle(record);
+          const evidence = acceptedEvidence(dir, done, readRecord);
           accepted = true;
-          return { version: 1, status: "accepted", userMessageId: done.userMessageId, attachmentIDs: done.attachmentIDs || [], replayed: false };
+          return { version: 1, status: "accepted", userMessageId: done.userMessageId, attachmentIDs: done.attachmentIDs || [], replayed: false,
+            ...evidence };
         } catch (error) {
           if (error.code === "saved_send_account_mismatch") throw fail("saved_send_uncertain");
           if (attempt + 1 < this.attempts) await this.wait(1000);
