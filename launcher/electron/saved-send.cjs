@@ -39,7 +39,7 @@ function validateRequest(r) {
   const attachments = attachmentManifest(r.attachments);
   if (r.family !== undefined && (attachments.length || !families.validFamily(r.family))) throw fail("saved_send_invalid_request");
   // A legacy sender must not settle or release a family-bound click by text.
-  return { version: r.family ? 2 : 1, ...(r.family ? {family:r.family} : {}), conversationId: r.conversationId, accountKey: r.accountKey, transactionId: r.transactionId, textHash: hash(r.text),
+  return { version: r.family ? 3 : 1, ...(r.family ? {family:r.family} : {}), conversationId: r.conversationId, accountKey: r.accountKey, transactionId: r.transactionId, textHash: hash(r.text),
     ...(attachments.length ? {attachments, attachmentHash: hash(JSON.stringify(attachments))} : {}) };
 }
 
@@ -163,7 +163,7 @@ class SavedSender {
     if (!path.isAbsolute(this.directory)) throw fail("saved_send_unsafe_state_directory");
     if (this.busy) throw fail("saved_send_busy");
     this.busy = true;
-    let ui, accepted = false, notSent = false;
+    let ui, accepted = false, notSent = false, waitingForAnswer = false;
     try {
       privateDirectory(this.directory);
       const dir = path.join(this.directory, hash(`${request.accountKey}:${request.conversationId}`));
@@ -213,19 +213,21 @@ class SavedSender {
         notSent = true;
         return {version: 1, status: 'not_sent', error: 'saved_send_not_attempted'};
       }
+      let completed = proof;
       const verifyPrior = () => {
         try {
-          revalidatePrior(this.directory, request, data, proof, readRecord, acknowledgedMessage);
+          completed = revalidatePrior(this.directory, request, data, completed, readRecord, acknowledgedMessage);
         } catch { throw fail(same ? 'saved_send_uncertain' : 'saved_send_uncertain_prior'); }
       };
       if (previous && Object.keys(identity).some(k => !isDeepStrictEqual(previous[k], identity[k]))) throw fail("saved_send_transaction_conflict");
       const settle = record => {
         if (!record || (record.family === undefined ? record.version !== 1 :
-            record.version !== 2 || !families.validFamily(record.family) || record.submitOutcome !== 'click_returned') || record.accountKey !== request.accountKey || record.conversationId !== request.conversationId || !HASH.test(record.transactionId || "") || !HASH.test(record.textHash || "") || !["submitting", "accepted"].includes(record.status)) throw fail("saved_send_invalid_record");
+            record.version !== 3 || !families.validFamily(record.family) || record.submitOutcome !== 'click_returned') || record.accountKey !== request.accountKey || record.conversationId !== request.conversationId || !HASH.test(record.transactionId || "") || !HASH.test(record.textHash || "") || !["submitting", "accepted"].includes(record.status)) throw fail("saved_send_invalid_record");
         if (record.status === "accepted") {
           if (!UUID.test(record.userMessageId || "")) throw fail("saved_send_invalid_record");
           return record;
         }
+        if (record.family) throw fail('saved_send_uncertain');
         const receipt = readRecord(path.join(dir, `${record.transactionId}.json`));
         if (receipt?.status === "accepted") {
           if (!isDeepStrictEqual(receipt.family, record.family) || ["version", "accountKey", "conversationId", "transactionId", "textHash", "parentId", "attachmentHash"].some(k => receipt[k] !== record[k]) || !UUID.test(receipt.userMessageId || "")) throw fail("saved_send_invalid_record");
@@ -248,12 +250,13 @@ class SavedSender {
           if (!same) throw fail('saved_send_uncertain');
           let verified;
           try {
-            verified = proofFor(this.directory, request, data, readRecord, acknowledgedMessage);
+            verified = proofFor(this.directory, request, data, readRecord, acknowledgedMessage,
+              identity.family ? previous : undefined);
             if (verified.priorTransactionId !== request.transactionId) throw fail('saved_send_uncertain');
             rememberProof(this.directory, verified, readRecord, writeRecord);
           } catch { throw fail('saved_send_uncertain'); }
           accepted = true;
-          this.onState(request, 'complete');
+          this.onState(request, verified.pending ? 'accepted' : 'complete');
           return {version: 1, status: 'accepted', userMessageId: verified.priorMessageId, attachmentIDs: [], replayed: true};
         }
         if (!same && previous.status !== 'accepted') throw fail('saved_send_uncertain');
@@ -307,6 +310,7 @@ class SavedSender {
       unchanged();
       if (proof) {
         verifyPrior();
+        if (proof.pending) rememberProof(this.directory, completed, readRecord, writeRecord);
         // No await between the last comparison and the durable click fence.
         // Finalize A using only its verified ID. A crash before B's complete
         // fence leaves the proof in place, blocking any changed journals.
@@ -314,6 +318,8 @@ class SavedSender {
           userMessageId: proof.priorMessageId, attachmentIDs: []});
       }
       let record = { ...identity, parentId, status: "submitting", createdAt: new Date().toISOString() };
+      if (identity.family && completed && active.textHash === identity.textHash)
+        record.earlierBranch = completed.branch;
       // Write active first: even a crash between these two writes prevents a new
       // transaction from racing a possibly submitted one.
       writeRecord(activeFile, record);
@@ -325,6 +331,9 @@ class SavedSender {
         result = await ui.submit(request.text, label);
       } catch { /* reconcile only a returned family click */ }
       if (result?.outcome === 'click_returned') {
+        if (identity.family && (!isDeepStrictEqual(readRecord(file), record)
+            || !isDeepStrictEqual(readRecord(activeFile), record) || readRecord(proofFile) !== null))
+          throw fail('saved_send_uncertain');
         record = {...record, submitOutcome: 'click_returned'};
         writeRecord(file, record);
         writeRecord(activeFile, record);
@@ -332,11 +341,19 @@ class SavedSender {
       if ((identity.family || active?.family && active.status === "submitting") && record.submitOutcome !== 'click_returned') throw fail('saved_send_uncertain');
       for (let attempt = 0; attempt < this.attempts; attempt++) {
         try {
-          data = checkedHistory(await this.readHistory(request.conversationId), request);
           if (identity.family) {
+            data = await readSource();
             await checkOwner();
             guardFamily();
+            // Leave the two original click records pinned, exactly as on
+            // restart. No future admission until the assistant finishes.
+            const verified = proofFor(this.directory, request, data, readRecord, acknowledgedMessage, record);
+            rememberProof(this.directory, verified, readRecord, writeRecord);
+            waitingForAnswer = verified.pending;
+            accepted = true;
+            return {version:1, status:'accepted', userMessageId:verified.priorMessageId, attachmentIDs:[], replayed:false};
           }
+          data = checkedHistory(await this.readHistory(request.conversationId), request);
           const done = settle(record);
           accepted = true;
           return { version: 1, status: "accepted", userMessageId: done.userMessageId, attachmentIDs: done.attachmentIDs || [], replayed: false };
@@ -348,7 +365,12 @@ class SavedSender {
       throw fail("saved_send_uncertain");
     } finally {
       const close = async () => {
-        try { await ui?.close(running => this.onState(request, running ? 'generating' : 'complete')); }
+        try {
+          await ui?.close(running => {
+            if (running) waitingForAnswer = false;
+            this.onState(request, running ? 'generating' : waitingForAnswer ? 'accepted' : 'complete');
+          });
+        }
         finally { this.busy = false; if (!accepted) this.onState(request, notSent ? 'not_sent' : 'needs_recovery'); }
       };
       if (accepted && ui) this.onState(request, 'accepted');
@@ -586,7 +608,7 @@ async function savedFamilies(host, target) {
         if (latest?.checked !== checked || JSON.stringify(latest.choices) !== JSON.stringify(choices))
           throw families.unavailable();
         guard();
-        return {version:1, ...target, scope, checked, choices};
+        return {version:1, proofVersion:1, ...target, scope, checked, choices};
       } finally { await ui.close(); }
     });
   } catch { throw families.unavailable(); }

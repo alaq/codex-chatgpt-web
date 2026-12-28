@@ -10,8 +10,9 @@ assert(!process.versions.electron && path.isAbsolute(root) && !fs.readdirSync(ro
 process.env.CODEX_WEB_GPT_SAVED_SEND_ENABLED = '1';
 process.env.CODEX_WEB_GPT_SAVED_SEND_DIR = path.join(root, 'journal');
 const accountKey = 'a'.repeat(64);
-const id = '30000000-0000-4000-8000-000000000000';
-const [parent, earlier, answer, next] = Array.from({length:4}, () => randomUUID());
+const receipt = process.argv[4] ? JSON.parse(process.argv[4]) : null;
+const id = receipt?.id || '30000000-0000-4000-8000-000000000000';
+const [parent, earlier, answer, next] = receipt?.ids || Array.from({length:4}, () => randomUUID());
 const data = {conversation_id:id,current_node:parent,mapping:{
   [parent]: {id:parent,message:{author:{role:'assistant'},status:'finished_successfully',end_turn:true}},
 }};
@@ -61,7 +62,20 @@ class FakeWindow {
   destroy() { this.closed = true; }
   isDestroyed() { return !!this.closed; }
 }
+let historyVersion=1;
+function recordFamily(text) {
+  receipt.ids = [parent, earlier, answer, next];
+  receipt.created ??= Date.now()/1000;
+  historyVersion = require('./family-history.cjs')(receipt.mode, data, receipt.ids, receipt.created, text);
+}
+if (receipt?.ids) recordFamily('First fixture');
 const families = process.argv[3] === '--families' ? require('./family-window.cjs').fixture(id, text => {
+  if (receipt) {
+    clicks++;
+    assert.equal(text,'First fixture');
+    recordFamily(text);
+    return;
+  }
   if (++clicks === 2) {
     data.mapping[next] = user(next, answer, text);
     data.current_node = next;
@@ -73,6 +87,7 @@ history.readSavedAccount = async () => sourceAccount;
 history.readSavedHistory = async (_, op) => {
   assert.deepEqual(op,{operation:'conversation',id});
   const snapshot = {version:1,accountKey:sourceAccount,raw:JSON.stringify(data)};
+  if (receipt) snapshot.version=historyVersion;
   if (swapDuringRead) {
     swapDuringRead = false;
     sourceAccount = 'b'.repeat(64);
@@ -106,7 +121,7 @@ if (families) host.savedFamilyBinding = (target, document) => ({
     else if (families && action === 'back') delete families.state.workspace;
     else if (action.startsWith('prepare-')) duringPreparation = action.slice('prepare-'.length);
     else if (action !== 'counts') changeSource(action);
-    console.log(JSON.stringify({opens,clicks,earlier,next,...families?.state}));
+    console.log(JSON.stringify({opens,clicks,earlier,next,...families?.state,...(receipt ? {receipt} : {})}));
   }
   await server.close();
 })().catch(()=>{process.exitCode=1;process.exit(1);});

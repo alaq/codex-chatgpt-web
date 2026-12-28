@@ -8,7 +8,7 @@ function unavailable() {
   return Object.assign(new Error('saved_send_family_unavailable'), {code:'saved_send_family_unavailable'});
 }
 function validFamily(value) {
-  return !!value && Object.keys(value).length === 2 && hex(value.id) && hex(value.scope);
+  return !!value && Object.keys(value).length === 3 && value.proofVersion === 1 && hex(value.id) && hex(value.scope);
 }
 function scopeFor(host, {accountKey, conversationId}, contents) {
   if (host.profile !== 'development' || host.browserInteractionMode() !== 'automatic' ||
