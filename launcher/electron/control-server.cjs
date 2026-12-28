@@ -2,7 +2,7 @@ const { createServer } = require("node:http");
 const { randomBytes, timingSafeEqual } = require("node:crypto");
 const { releaseRetainedConversation } = require("./retained-turn-release.cjs");
 const { readSavedHistory } = require("./saved-history.cjs");
-const { sendSavedConversation, savedSendStatus } = require("./saved-send.cjs");
+const { sendSavedConversation, savedSendStatus, savedFamilies } = require("./saved-send.cjs");
 const { downloadSavedMedia } = require('./saved-media.cjs');
 const { createSavedConversation } = require('./saved-create.cjs');
 
@@ -103,6 +103,7 @@ class BrowserControlServer {
     const isTurnRelease = request.url === "/v1/turn/release";
     const isSessionInspect = request.url === "/v1/session/inspect";
     const isHistoryRead = request.url === "/v1/history/read";
+    const isFamilies = request.url === "/v1/saved/families";
     const isSavedSend = request.url === "/v1/saved/send";
     const isSavedStatus = request.url === "/v1/saved/status";
     const isSavedMedia = request.url === "/v1/saved/media";
@@ -115,7 +116,7 @@ class BrowserControlServer {
       ["/v1/manual/end", "end"],
       ["/v1/manual/cancel", "cancel"],
     ]).get(request.url);
-    if (request.method !== "POST" || (!isTurn && !isTurnRelease && !isSessionInspect && !isHistoryRead && !isSavedSend && !isSavedStatus && !isSavedMedia && !isSavedCreate && !manualAction)) {
+    if (request.method !== "POST" || (!isTurn && !isTurnRelease && !isSessionInspect && !isHistoryRead && !isFamilies && !isSavedSend && !isSavedStatus && !isSavedMedia && !isSavedCreate && !manualAction)) {
       writeJson(response, 404, { error: "not_found" });
       return;
     }
@@ -129,6 +130,7 @@ class BrowserControlServer {
       if (!host) throw new Error("browser host is not ready");
       if (isSavedCreate) {writeJson(response,200,await createSavedConversation(host,body));return;}
       if (isSavedMedia) { writeJson(response, 200, await downloadSavedMedia(host, body)); return; }
+      if (isFamilies) { writeJson(response, 200, await savedFamilies(host, body)); return; }
       if (isSavedStatus) { writeJson(response, 200, await savedSendStatus(host, body)); return; }
       if (isSavedSend) {
         writeJson(response, 200, await sendSavedConversation(host, body));

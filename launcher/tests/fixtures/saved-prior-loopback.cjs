@@ -10,8 +10,9 @@ assert(!process.versions.electron && path.isAbsolute(root) && !fs.readdirSync(ro
 process.env.CODEX_WEB_GPT_SAVED_SEND_ENABLED = '1';
 process.env.CODEX_WEB_GPT_SAVED_SEND_DIR = path.join(root, 'journal');
 const accountKey = 'a'.repeat(64);
-const id = '30000000-0000-4000-8000-000000000000';
-const [parent, earlier, answer, next] = Array.from({length:4}, () => randomUUID());
+const receipt = process.argv[4] ? JSON.parse(process.argv[4]) : null;
+const id = receipt?.id || '30000000-0000-4000-8000-000000000000';
+const [parent, earlier, answer, next] = receipt?.ids || Array.from({length:4}, () => randomUUID());
 const data = {conversation_id:id,current_node:parent,mapping:{
   [parent]: {id:parent,message:{author:{role:'assistant'},status:'finished_successfully',end_turn:true}},
 }};
@@ -61,12 +62,32 @@ class FakeWindow {
   destroy() { this.closed = true; }
   isDestroyed() { return !!this.closed; }
 }
-require.cache[require.resolve('electron')] = {exports:{BrowserWindow:FakeWindow},loaded:true};
+let historyVersion=1;
+function recordFamily(text) {
+  receipt.ids = [parent, earlier, answer, next];
+  receipt.created ??= Date.now()/1000;
+  historyVersion = require('./family-history.cjs')(receipt.mode, data, receipt.ids, receipt.created, text);
+}
+if (receipt?.ids) recordFamily('First fixture');
+const families = process.argv[3] === '--families' ? require('./family-window.cjs').fixture(id, text => {
+  if (receipt) {
+    clicks++;
+    assert.equal(text,'First fixture');
+    recordFamily(text);
+    return;
+  }
+  if (++clicks === 2) {
+    data.mapping[next] = user(next, answer, text);
+    data.current_node = next;
+  }
+}) : null;
+require.cache[require.resolve('electron')] = {exports:{BrowserWindow:families?.FakeWindow ?? FakeWindow},loaded:true};
 const history = require('../../electron/saved-history.cjs');
 history.readSavedAccount = async () => sourceAccount;
 history.readSavedHistory = async (_, op) => {
   assert.deepEqual(op,{operation:'conversation',id});
   const snapshot = {version:1,accountKey:sourceAccount,raw:JSON.stringify(data)};
+  if (receipt) snapshot.version=historyVersion;
   if (swapDuringRead) {
     swapDuringRead = false;
     sourceAccount = 'b'.repeat(64);
@@ -79,6 +100,10 @@ SavedSender.prototype.send = function(request) { this.attempts=1; return send.ca
 const {BrowserControlServer} = require('../../electron/control-server.cjs');
 const host = {profile:'development',browserInteractionMode:()=>'automatic',view:{webContents:{session:{}}},
   withManualOperation: async (_,call)=>call()};
+if (families) host.savedFamilyBinding = (target, document) => ({
+  ...target, accountKey:sourceAccount, conversationId:id, document, dedicatedSaved:true,
+  authorized:true, workspaceKey:families.state.workspace || 'c'.repeat(64), grantKey:'d'.repeat(64),
+});
 (async () => {
   const server = await new BrowserControlServer({logger:{info(){},warn(){},error(){}},
     getBrowserHost:()=>host,getPreferences:()=>({})}).start();
@@ -90,9 +115,13 @@ const host = {profile:'development',browserInteractionMode:()=>'automatic',view:
       data.mapping[earlier] = user(earlier,parent,'First fixture');
       data.mapping[answer] = {id:answer,parent:earlier,message:{id:answer,author:{role:'assistant'},status:'finished_successfully',end_turn:true}};
       data.current_node=answer;
-    } else if (action.startsWith('prepare-')) duringPreparation = action.slice('prepare-'.length);
+    } else if (families && action === 'withdraw') families.state.disabled = true;
+    else if (families && action === 'restore') families.state.disabled = false;
+    else if (families && action === 'move') families.state.workspace = 'e'.repeat(64);
+    else if (families && action === 'back') delete families.state.workspace;
+    else if (action.startsWith('prepare-')) duringPreparation = action.slice('prepare-'.length);
     else if (action !== 'counts') changeSource(action);
-    console.log(JSON.stringify({opens,clicks,earlier,next}));
+    console.log(JSON.stringify({opens,clicks,earlier,next,...families?.state,...(receipt ? {receipt} : {})}));
   }
   await server.close();
 })().catch(()=>{process.exitCode=1;process.exit(1);});

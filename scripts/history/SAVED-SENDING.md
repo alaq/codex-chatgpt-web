@@ -17,8 +17,7 @@ The directory is owner-only state outside the repository. Keep it across restart
 The capability is off unless explicitly enabled, requires automatic browser mode,
 and reuses the signed-in DEV session without exporting credentials. It creates a
 separate temporary browser window at the exact saved conversation URL and closes
-that window after generation. It does not create Temporary Chats or select a
-different web model. The observed live test used the conversation's existing model.
+that window after generation. Ordinary requests leave the family untouched. The observed live test used the conversation's existing model.
 
 `scripts/history/send.py --descriptor /absolute/private/launcher-browser.json`
 reads one JSON object from stdin. Prompts and credentials must not appear in argv:
@@ -103,7 +102,7 @@ the same saved conversation were verified on September 11, 2026.
 
 ## Model menu evidence and limits
 
-The saved sender still has no model parameter. The following read-only
+The following read-only
 observation came from a fresh, unsent web composer. It establishes only
 how that menu displays a choice. See the [synthetic fixture](../../tests/composer-family-menu.test.ts).
 
@@ -123,10 +122,18 @@ Run `bun test tests/composer-family-menu.test.ts tests/chatgpt-session.test.ts`
 with the repository dependencies installed. The fixture has no click,
 keyboard, history, account or send path. It is outside the runtime.
 
-A saved-chat implementation still needs visible evidence of the exact
-active account and workspace, a bound saved conversation, and a clear
-statement of where a change persists. On an authorized disposable chat,
-verify enabled choices, the checked family after reopening the menu and
-chat, and an unchanged fresh composer. Stop before any change if the
-scope is unclear. Recheck identity and selection before explicit send.
-Receipt lookups must leave the composer and selection untouched.
+## Bound family contract for an existing saved text conversation
+
+**Disabled on the stock launcher.** The signed-in account hash identifies a user across workspaces. The launcher lacks independent, exact proof of the selected workspace. Only an authorized host can supply the synchronous `savedFamilyBinding({accountKey, conversationId}, contents)` check. It must revalidate the current user, active workspace, exact saved chat and grant every time, without opening a picker or mutating the browser. Return the verified account and conversation, `authorized: true`, and separate 64-character lowercase hex `workspaceKey` and `grantKey` values. Rotate the latter on revocation or replacement. With a window, require the same isolated, ordinary saved composer in the current session, return its exact WebContents as `document` and attest `dedicatedSaved: true`. A name, a URL or echoing request fields cannot establish this. Only the synthetic fixture supplies this evidence here.
+
+The authenticated `POST /v1/saved/families` route takes exactly `accountKey` and `conversationId`. The new `families.py` client uses the same descriptor and stdin convention. The route checks the idle conversation before and after inspection and returns version 1, `proofVersion: 1`, both IDs, an opaque grant scope, enabled `choices` and one `checked` family. Opening the menu never selects a family. Summary, power, older submenus, inferred entitlements and the serving model are outside the contract.
+
+For an explicit next text send, include `family: {scope, id, proofVersion: 1}` on the existing saved send request. The ID is the SHA-256 hex digest of the UTF-8 bytes of `JSON.stringify(["family-radio-v1", label])`. The launcher rechecks the destination after navigation, selects the enabled radio when needed, checks it again after reopening and repeats the exact readback alongside the draft and Send button before clicking once. There is no settings or global-default action. The checked family can reset on reload. No persistence or actual reply-model guarantee follows.
+
+Keep all three fields on receipt checks. Journal version 3 requires matching active and transaction records with evidence that the click returned. Reject older family records and missing proof versions. Both immediate and restarted checks require supported history, the exact account and conversation and one visible successful text child of the original parent on the current branch. Its native ID, body, timestamp within 30 seconds of journaling and absence of attachments must agree. Insufficient evidence leaves the operation unresolved. Never retry a click to find its receipt.
+
+The user message can be accepted before the assistant finishes. Releasing the next send separately requires a completed answer on the verified branch. A deliberate repeat of identical words after that answer needs a distinct user ID under the answer. The preceding identical message is exempt from ambiguity checks only when its exact verified branch still matches.
+
+The existing identify/verify path checks the original grant without any menu interaction. A change before the journal can give a definite refusal. A failure after journaling without evidence that the click returned remains uncertain and blocks another submission. Keep that journal intact. Do not downgrade with outstanding work.
+
+Run `node --test --test-concurrency=1 launcher/tests/{saved-family,saved-send,prior-receipt,saved-create,control-server}.test.cjs` with launcher dependencies present. These tests use a simulated window. Real Electron menu behavior, grant evidence and scope across accounts still need independent verification before activation.
