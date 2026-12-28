@@ -72,6 +72,26 @@ Raw nodes, hidden reasoning, alternate branches, attachment URLs, credentials,
 and vault relationships are excluded. A missing or unbound archive is an error.
 Output contains private conversation text and must not be committed or logged.
 
+### Unfinished reads and project filing
+
+The writer holds `.collector.lock` throughout capture. An incomplete or outdated
+detail commits an `unfinished_reads` row for that account and conversation before
+publishing any progress file. Even if both reads are rejected or a writer exits
+before the file appears, consumers must withhold automatic filing. A consumer
+must share the lock through its decision and verify the current archive revision,
+account and absence of an unfinished row. A feed snapshot alone is insufficient.
+
+A complete detail must meet the highest observed update time and retain the
+observed completed user turns in order. The collector commits that revision,
+retires only matching progress bytes, then clears the marker. A changed branch,
+unrecognized progress file or interrupted cleanup leaves filing blocked. Recheck
+with `capture --id` or `sync --refresh-known` within the scan window.
+
+The first writer opening an older archive marks existing rows unverified until
+rechecked. It does not advance the checkpoint or fetch history for this migration.
+Never mix writer versions. A different producer's existing `unfinished_reads`
+schema requires separate compatibility review and is refused.
+
 ## Coverage
 
 Verified locally: regular saved chats, mobile-created chat discovery, continuation of an already captured chat, discovery of an old thread updated after the checkpoint, multiple catch-up batches, no-change repeat, and existing project ID matching. Access does not depend on visiting each chat in the browser. Older histories can be explicitly sampled.

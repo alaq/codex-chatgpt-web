@@ -9,9 +9,19 @@ import sqlite3
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 VERSION = 1
 UUID = re.compile(r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$', re.I)
+
+
+class Unfinished(NamedTuple):
+    account: str
+    source_update: float
+    progress: str | None
+    prior_progress: str | None
+    user_count: int
+    user_hash: str
 
 
 def encode(value):
@@ -173,7 +183,33 @@ class Archive:
         version = self.meta('schema_version')
         if version is not None and version != str(VERSION):
             raise ValueError('Unsupported archive version')
+        try:
+            self._publication_schema()
+        except Exception:
+            self.db.close()
+            raise
         self.set_meta('schema_version', str(VERSION))
+
+    def _publication_schema(self):
+        # Old archives have no proof that an absent progress file means a
+        # completed capture. Fence their existing revisions without fetching
+        # any history or moving the discovery checkpoint.
+        contract = self.meta('progress_publication')
+        if contract == '1':
+            self.db.execute('SELECT id,account_key,source_update,progress,prior_progress,user_count,user_hash FROM unfinished_reads LIMIT 0')
+            return
+        if contract is not None or self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='unfinished_reads'").fetchone():
+            raise ValueError('Incompatible progress producer; use a separate archive')
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            self.db.execute('''CREATE TABLE unfinished_reads (
+                id TEXT PRIMARY KEY, account_key TEXT NOT NULL, source_update REAL NOT NULL,
+                progress TEXT, prior_progress TEXT, user_count INTEGER NOT NULL, user_hash TEXT NOT NULL)''')
+            self.db.execute('''INSERT INTO unfinished_reads
+                SELECT id,?,source_update,NULL,NULL,0,? FROM conversations''',
+                (self.meta('account_key'), digest([])))
+            self.db.execute("INSERT INTO meta VALUES ('progress_publication','1')")
 
     def close(self):
         self.db.close()
@@ -201,16 +237,64 @@ class Archive:
         row = self.db.execute('SELECT revision,source_update,normalized FROM conversations WHERE id=?', (cid,)).fetchone()
         return {'revision': row[0], 'source_update': row[1], 'data': json.loads(row[2])} if row else None
 
-    def ingest(self, envelope):
+    def _publication(self, key, data, normalized, revision, previous, listed, progress):
+        cid = normalized['id']
+        source_update = timestamp(data.get('update_time'))
+        row = self.db.execute('''SELECT account_key,source_update,progress,prior_progress,user_count,user_hash
+                                 FROM unfinished_reads WHERE id=?''', (cid,)).fetchone()
+        pending = Unfinished(*row) if row else None
+        floor = max(source_update, listed if listed is not None else source_update,
+                    previous['source_update'] if previous else source_update)
+        if pending:
+            if pending.account != key:
+                raise ValueError('Unfinished conversation account mismatch')
+            floor = max(floor, timestamp(pending.source_update))
+        if pending or normalized['incomplete'] or source_update < floor:
+            from bridge_progress import completed_messages, progress_body, progress_hash, publish_progress
+            # A crash between the durable marker and rename can leave either
+            # exact publication on disk. Never replace an unrelated file.
+            existing = progress_hash(self.root, cid)
+            if existing and (not pending or existing not in (pending.progress, pending.prior_progress)):
+                raise ValueError('Unverified conversation progress')
+            visible = completed_messages(data, normalized)
+            users = [[m['node_id'], m['id'], m['text'], m['attachments']] for m in visible if m['role'] == 'user']
+            # An older completion or changed branch cannot erase an observed
+            # withdrawal, even if the provider reuses a timestamp.
+            if pending and (not 0 <= pending.user_count <= len(users)
+                            or digest(users[:pending.user_count]) != pending.user_hash):
+                raise ValueError('Unresolved conversation branch changed')
+            if normalized['incomplete'] or source_update < floor:
+                body = None
+                if progress and normalized['incomplete']:
+                    body = progress_body(key, normalized, visible, revision, previous['revision'] if previous else None)
+                marker = digest(body) if body else existing
+                # Commit before exposing a file, including when the detail
+                # itself is too old to advance the saved checkpoint.
+                with self.db:
+                    self.db.execute('INSERT OR IGNORE INTO meta VALUES (?,?)', ('account_key', key))
+                    self.db.execute('INSERT OR REPLACE INTO unfinished_reads VALUES (?,?,?,?,?,?,?)',
+                                    (cid, key, floor, marker, existing, len(users), digest(users)))
+                if body:
+                    publish_progress(self.root, cid, body)
+                if source_update < floor:
+                    raise ValueError('Fetched conversation is older than its history entry; retry')
+                raise ValueError('Conversation is still generating; retry after completion')
+        return pending
+
+    def ingest(self, envelope, *, expected_id=None, listed=None, progress=False):
         key = self.check_account(envelope['accountKey'])
         data = json.loads(envelope['raw'])
         normalized, node_hashes, revision = normalize(data)
-        if normalized['incomplete']:
-            raise ValueError('Conversation is still generating; retry after completion')
         cid = normalized['id']
+        if expected_id is not None and cid != expected_id:
+            raise ValueError('Fetched conversation ID mismatch')
         source_update = timestamp(data.get('update_time'))
         previous = self.current(cid)
+        pending = self._publication(key, data, normalized, revision, previous, listed, progress)
+
         if previous and previous['revision'] == revision:
+            if pending:
+                self._settle(cid, revision, pending)
             return {'id': cid, 'changed': False, 'added_nodes': 0, 'added_messages': 0, 'changed_messages': 0}
         old_messages = {m['id']: m for m in previous['data']['messages']} if previous else {}
         added = sum(m['id'] not in old_messages for m in normalized['messages'])
@@ -226,8 +310,25 @@ class Archive:
                                               (cid, nid, node_hash, encode(data['mapping'][nid]))).rowcount
             self.db.execute('INSERT INTO conversations VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,source_update=excluded.source_update,normalized=excluded.normalized',
                             (cid, revision, source_update, encode(normalized)))
+        if pending:
+            self._settle(cid, revision, pending)
         return {'id': cid, 'changed': True, 'added_nodes': added_nodes, 'added_messages': added, 'changed_messages': changed,
                 'messages': len(normalized['messages']), 'revision': revision}
+
+    def _settle(self, cid, revision, pending):
+        # Still under the CLI's exclusive publication lock. Leave the veto
+        # durable across both a failed commit and an interrupted cleanup.
+        if pending.progress or pending.prior_progress:
+            from bridge_progress import retire_progress
+            retire_progress(self.root, cid, (pending.progress, pending.prior_progress))
+        with self.db:
+            deleted = self.db.execute('''DELETE FROM unfinished_reads WHERE id=? AND account_key=?
+                AND source_update=? AND progress IS ? AND prior_progress IS ? AND user_count=? AND user_hash=?
+                AND EXISTS (SELECT 1 FROM conversations WHERE id=? AND revision=?)
+                AND (SELECT value FROM meta WHERE key='account_key')=?''',
+                (cid, *pending, cid, revision, pending.account))
+            if deleted.rowcount != 1:
+                raise ValueError('Conversation changed before publication completed')
 
     def all(self):
         return [json.loads(row[0]) for row in self.db.execute('SELECT normalized FROM conversations ORDER BY id')]
@@ -308,12 +409,8 @@ def scan(archive, client, since, max_pages=5, max_conversations=10, page_size=20
                 response = client({'operation': 'conversation', 'id': cid})
                 if response['accountKey'] != account_key:
                     raise ValueError('Account changed during conversation fetch')
-                body = json.loads(response['raw'])
-                if (body.get('conversation_id') or body.get('id')) != cid:
-                    raise ValueError('Fetched conversation ID mismatch')
-                if timestamp(body.get('update_time')) < updated:
-                    raise ValueError('Fetched conversation is older than its history entry; retry')
-                result = archive.ingest(response)
+                result = archive.ingest(response, expected_id=cid, listed=updated,
+                                        progress=bool(getattr(client, 'progress_root', None)))
                 refreshed[cid] = updated
                 if processed_ids is not None:
                     processed_ids.add(cid)
