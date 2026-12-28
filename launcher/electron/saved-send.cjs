@@ -1,5 +1,6 @@
 // Separate from the task adapter: this continues an existing saved conversation.
 // It never calls the Temporary Chat sender or forwards session credentials.
+const families = require('./saved-family.cjs');
 const fs = require("node:fs");
 const {isDeepStrictEqual} = require('node:util');
 const {revalidatePrior, proofFor, rememberProof} = require('./prior-receipt.cjs');
@@ -32,11 +33,13 @@ function validateRequest(r) {
     || !UUID.test(r.conversationId || "") || !HASH.test(r.accountKey || "") || !HASH.test(r.transactionId || "")
     || typeof r.text !== "string" || (!r.text.trim() && !r.attachments?.length) || Buffer.byteLength(r.text) > 12000 || r.text.includes("\0")
     || (r.reconcileOnly !== undefined && typeof r.reconcileOnly !== 'boolean')
-    || Object.keys(r).some(k => !["version", "conversationId", "accountKey", "transactionId", "text", "attachments", "reconcileOnly"].includes(k))) {
+    || Object.keys(r).some(k => !["version", "conversationId", "accountKey", "transactionId", "text", "attachments", "reconcileOnly", "family"].includes(k))) {
     throw fail("saved_send_invalid_request");
   }
   const attachments = attachmentManifest(r.attachments);
-  return { version: 1, conversationId: r.conversationId, accountKey: r.accountKey, transactionId: r.transactionId, textHash: hash(r.text),
+  if (r.family !== undefined && (attachments.length || !families.validFamily(r.family))) throw fail("saved_send_invalid_request");
+  // A legacy sender must not settle or release a family-bound click by text.
+  return { version: r.family ? 2 : 1, ...(r.family ? {family:r.family} : {}), conversationId: r.conversationId, accountKey: r.accountKey, transactionId: r.transactionId, textHash: hash(r.text),
     ...(attachments.length ? {attachments, attachmentHash: hash(JSON.stringify(attachments))} : {}) };
 }
 
@@ -69,6 +72,7 @@ function writeRecord(file, record) {
 function checkedHistory(envelope, request) {
   if (envelope.accountKey !== request.accountKey) throw fail("saved_send_account_mismatch");
   const data = JSON.parse(envelope.raw);
+  if (request.family && data.id !== undefined && data.id !== request.conversationId) throw fail("saved_send_source_identity_changed");
   if ((data.conversation_id || data.id) !== request.conversationId || !data.mapping || !data.current_node || !data.mapping[data.current_node]) throw fail("saved_send_source_identity_changed");
   return data;
 }
@@ -150,8 +154,8 @@ function insertComposerText(editor, text) {
 }
 
 class SavedSender {
-  constructor({ directory, readHistory, verifyAccount, openConversation, wait = delay, attempts = 20, backgroundClose = false, onState = () => {} }) {
-    Object.assign(this, { directory, readHistory, verifyAccount, openConversation, wait, attempts, backgroundClose, onState });
+  constructor({ directory, readHistory, verifyAccount, openConversation, familyScope, wait = delay, attempts = 20, backgroundClose = false, onState = () => {} }) {
+    Object.assign(this, { directory, readHistory, verifyAccount, openConversation, familyScope, wait, attempts, backgroundClose, onState });
     this.busy = false;
   }
   async send(request) {
@@ -171,6 +175,15 @@ class SavedSender {
       const original = readRecord(file);
       const previous = original || (same ? active : null);
       if (!previous && !request.reconcileOnly) this.onState(request, 'preparing');
+      if (same && !isDeepStrictEqual(active.family, previous.family)) throw fail('saved_send_uncertain');
+      if (previous && !isDeepStrictEqual(previous.family, identity.family)) throw fail('saved_send_transaction_conflict');
+      const guardFamily = () => {
+        for (const row of [identity, active?.status === 'submitting' ? active : null]) {
+          if (row?.family && (!families.validFamily(row.family) || this.familyScope?.(request, ui?.contents) !== row.family.scope))
+            throw families.unavailable();
+        }
+        if (ui && (identity.family || active?.family) && (!ui.contents || ui.sameSession?.() !== true)) throw families.unavailable();
+      };
       const unresolvedText = previous?.status === 'submitting' && !identity.attachments;
       const checkOwner = async () => {
         let account;
@@ -182,11 +195,12 @@ class SavedSender {
       };
       const readSource = async () => {
         const envelope = await this.readHistory(request.conversationId);
-        if ((proof || unresolvedText) && envelope.version !== 1) throw fail('saved_send_source_identity_changed');
+        if ((proof || unresolvedText || identity.family) && envelope.version !== 1) throw fail('saved_send_source_identity_changed');
         return checkedHistory(envelope, request);
       };
       let data = await readSource();
-      if (unresolvedText || (proof && same)) await checkOwner();
+      if (identity.family || active?.family || unresolvedText || (proof && same)) await checkOwner();
+      if (previous || request.reconcileOnly || active?.status === 'submitting') guardFamily();
       const unchanged = () => {
         if (!isDeepStrictEqual(readRecord(activeFile), active) || !isDeepStrictEqual(readRecord(proofFile), proof)
             || !isDeepStrictEqual(readRecord(file), original)) throw fail('saved_send_uncertain');
@@ -204,16 +218,17 @@ class SavedSender {
           revalidatePrior(this.directory, request, data, proof, readRecord, acknowledgedMessage);
         } catch { throw fail(same ? 'saved_send_uncertain' : 'saved_send_uncertain_prior'); }
       };
-      if (previous && Object.keys(identity).some(k => JSON.stringify(previous[k]) !== JSON.stringify(identity[k]))) throw fail("saved_send_transaction_conflict");
+      if (previous && Object.keys(identity).some(k => !isDeepStrictEqual(previous[k], identity[k]))) throw fail("saved_send_transaction_conflict");
       const settle = record => {
-        if (!record || record.version !== 1 || record.accountKey !== request.accountKey || record.conversationId !== request.conversationId || !HASH.test(record.transactionId || "") || !HASH.test(record.textHash || "") || !["submitting", "accepted"].includes(record.status)) throw fail("saved_send_invalid_record");
+        if (!record || (record.family === undefined ? record.version !== 1 :
+            record.version !== 2 || !families.validFamily(record.family) || record.submitOutcome !== 'click_returned') || record.accountKey !== request.accountKey || record.conversationId !== request.conversationId || !HASH.test(record.transactionId || "") || !HASH.test(record.textHash || "") || !["submitting", "accepted"].includes(record.status)) throw fail("saved_send_invalid_record");
         if (record.status === "accepted") {
           if (!UUID.test(record.userMessageId || "")) throw fail("saved_send_invalid_record");
           return record;
         }
         const receipt = readRecord(path.join(dir, `${record.transactionId}.json`));
         if (receipt?.status === "accepted") {
-          if (["version", "accountKey", "conversationId", "transactionId", "textHash", "parentId", "attachmentHash"].some(k => receipt[k] !== record[k]) || !UUID.test(receipt.userMessageId || "")) throw fail("saved_send_invalid_record");
+          if (!isDeepStrictEqual(receipt.family, record.family) || ["version", "accountKey", "conversationId", "transactionId", "textHash", "parentId", "attachmentHash"].some(k => receipt[k] !== record[k]) || !UUID.test(receipt.userMessageId || "")) throw fail("saved_send_invalid_record");
           writeRecord(activeFile, receipt);
           return receipt;
         }
@@ -254,8 +269,27 @@ class SavedSender {
       else if (active) settle(active);
       checkIdle(data);
       const parentId = data.current_node;
+      const refuseFamily = () => {
+        notSent = true;
+        return {version:1, status:'not_sent', error:'saved_send_family_unavailable'};
+      };
+      if (identity.family) {
+        try { guardFamily(); } catch { return refuseFamily(); }
+      }
       ui = await this.openConversation(request.conversationId, request.text, request.attachments || []);
+      if (identity.family) {
+        try { guardFamily(); } catch { return refuseFamily(); }
+      }
       await ui.prepare(request.text);
+      let label;
+      if (identity.family) {
+        try {
+          await checkOwner();
+          guardFamily();
+          label = await ui.familyMenu.select(identity.family.id, guardFamily);
+          if (!label || families.familyID(label) !== identity.family.id) return refuseFamily();
+        } catch { return refuseFamily(); }
+      }
       data = await readSource();
       checkIdle(data);
       if (data.current_node !== parentId) throw fail("saved_send_source_changed");
@@ -263,6 +297,13 @@ class SavedSender {
       // owner can change during that fetch. Recheck after it finishes, then
       // compare the journals again before the synchronous submission fence.
       await checkOwner();
+      if (identity.family) {
+        try {
+          guardFamily();
+          if (await ui.verifyFamily(label, request.text) !== true) return refuseFamily();
+          guardFamily();
+        } catch { return refuseFamily(); }
+      } else if (active?.status === 'submitting') guardFamily();
       unchanged();
       if (proof) {
         verifyPrior();
@@ -279,15 +320,23 @@ class SavedSender {
       writeRecord(file, record);
       if (proof) fs.renameSync(proofFile, path.join(dir, 'verified-' + active.transactionId + '.json'));
       let result;
-      try { result = await ui.submit(request.text); } catch { /* reconcile; no second click */ }
+      try {
+        if (identity.family || active?.status === 'submitting') guardFamily();
+        result = await ui.submit(request.text, label);
+      } catch { /* reconcile only a returned family click */ }
       if (result?.outcome === 'click_returned') {
         record = {...record, submitOutcome: 'click_returned'};
         writeRecord(file, record);
         writeRecord(activeFile, record);
       }
+      if ((identity.family || active?.family && active.status === "submitting") && record.submitOutcome !== 'click_returned') throw fail('saved_send_uncertain');
       for (let attempt = 0; attempt < this.attempts; attempt++) {
         try {
           data = checkedHistory(await this.readHistory(request.conversationId), request);
+          if (identity.family) {
+            await checkOwner();
+            guardFamily();
+          }
           const done = settle(record);
           accepted = true;
           return { version: 1, status: "accepted", userMessageId: done.userMessageId, attachmentIDs: done.attachmentIDs || [], replayed: false };
@@ -314,6 +363,7 @@ class SavedSender {
 async function openSavedConversation(host, id, expectedText, attachments = []) {
   const { BrowserWindow } = require("electron");
   const creating = id === 'new';
+  const readingFamilies = !creating && expectedText === null;
   const url = creating ? 'https://chatgpt.com/' : `https://chatgpt.com/c/${id}`;
   const session = host.view.webContents.session;
   const win = new BrowserWindow({ show: false, width: 1000, height: 900, webPreferences: {
@@ -327,7 +377,7 @@ async function openSavedConversation(host, id, expectedText, attachments = []) {
     const stop = document.querySelector('[data-testid="stop-button"]');
     return {ready: !!editor && (editor.isContentEditable || editor.tagName === 'TEXTAREA') && !stop,
       temporary: !!document.querySelector('[data-testid="temporary-chat-indicator"], [data-testid="temporary-chat-banner"]'),
-      text: (${readComposerText.toString()})(editor)};
+      text: ${readingFamilies} ? '' : (${readComposerText.toString()})(editor)};
   })()`;
   try {
     await contents.loadURL(url);
@@ -339,7 +389,7 @@ async function openSavedConversation(host, id, expectedText, attachments = []) {
       if (state.ready) {
         // A rejected pre-submit attempt can leave its exact draft in ChatGPT.
         // Reuse only that same requested text; never erase an unrelated draft.
-        if (state.text.trim() && !repairableComposerDraft(state.text.trim(), expectedText.trim())) throw fail("saved_send_existing_draft");
+        if (!readingFamilies && state.text.trim() && !repairableComposerDraft(state.text.trim(), expectedText.trim())) throw fail("saved_send_existing_draft");
         ready = true; break;
       }
       await delay(300);
@@ -363,7 +413,25 @@ async function openSavedConversation(host, id, expectedText, attachments = []) {
     win.destroy();
     throw fail(error.code === "saved_send_existing_draft" ? error.code : diagnostic.challenge ? 'saved_send_challenge' : diagnostic.loginRequired ? 'saved_send_login_required' : "saved_send_composer_unavailable");
   }
+  // Repeat exactly the same readback in the click script after fsync.
+  function familyCheck(label, text) {
+    return `(() => {
+      if (location.href !== ${JSON.stringify(url)} ||
+          !(${families.panel.toString()})(location.href, 'verify', ${JSON.stringify(label)})) return false;
+      const editor = document.querySelector('#prompt-textarea');
+      const buttons = document.querySelectorAll('button[data-testid="send-button"]');
+      const button = buttons[0], form = editor?.closest('form');
+      return !!form && buttons.length === 1 && !button.disabled && button.getClientRects().length > 0 &&
+        button.closest('form') === form && !button.closest('[inert],[aria-disabled="true"],[aria-hidden="true"]') &&
+        !form.querySelector('[role="group"][aria-label]') &&
+        (${readComposerText.toString()})(editor) === ${JSON.stringify(text)};
+    })()`;
+  }
   return {
+    contents, familyMenu: families.menu(contents, url),
+    readFamily: () => contents.executeJavaScript('(' + families.panel.toString() + ')(...' +
+      JSON.stringify([url, 'read']) + ')'),
+    verifyFamily: (label, text) => contents.executeJavaScript(familyCheck(label, text)),
     sameSession: () => host.view?.webContents?.session === session && contents.session === session,
     async conversationId() { return contents.getURL().match(/^https:\/\/chatgpt\.com\/c\/([a-f0-9-]{36})$/)?.[1] || null; },
     async prepare(text) {
@@ -410,18 +478,23 @@ async function openSavedConversation(host, id, expectedText, attachments = []) {
       }
       throw fail("saved_send_draft_mismatch");
     },
-    async submit(text) {
+    async submit(text, label) {
       const result = await contents.executeJavaScript(`(() => {
         if (location.href !== ${JSON.stringify(url)}) return false;
         const editor = document.querySelector('#prompt-textarea');
         const button = document.querySelector('button[data-testid="send-button"]');
         if (!editor || (${readComposerText.toString()})(editor).trim() !== ${JSON.stringify(text.trim())} || !button || button.disabled) return false;
+        if (!${label === undefined ? 'true' : familyCheck(label, text)}) return false;
         button.click(); return true;
       })()`);
       if (result !== true) throw fail("saved_send_submit_unavailable");
       return {outcome: 'click_returned'};
     },
     async close(onGeneration = () => {}) {
+      if (readingFamilies) {
+        if (!win.isDestroyed()) win.destroy();
+        return;
+      }
       // Keep the page alive while ChatGPT streams. The user-message receipt is
       // already durable, so even a timeout here must never trigger another click.
       try {
@@ -438,7 +511,7 @@ async function openSavedConversation(host, id, expectedText, attachments = []) {
   };
 }
 
-let sender;
+let sender, senderHost;
 const sendStates = new Map();
 function recordSendState(request, phase) {
   sendStates.set(`${request.accountKey}:${request.conversationId}`, {version: 1, phase, updatedAt: Date.now()});
@@ -456,7 +529,7 @@ async function checkEarlierSend(host, request) {
     return await host.withManualOperation('saved receipt check', async () => {
       try {
         const result = await require('./prior-receipt.cjs').checkPrior(request, {
-          root, readRecord, writeRecord, acknowledgedMessage, current,
+          root, readRecord, writeRecord, acknowledgedMessage, current, familyScope: target => families.scopeFor(host, target),
           verifyAccount: () => readSavedAccount(host),
           readHistory: id => readSavedHistory(host, {operation: 'conversation', id}),
         });
@@ -483,22 +556,62 @@ function savedSendStatus(host, request) {
   if (state?.priorRevision) return {version: 1, phase: state.phase, updatedAt: state.updatedAt};
   return state && Date.now() - state.updatedAt < 300000 ? state : {version: 1, phase: 'idle', updatedAt: Date.now()};
 }
+async function savedFamilies(host, target) {
+  if (host.profile !== 'development' || process.env.CODEX_WEB_GPT_SAVED_SEND_ENABLED !== '1' ||
+      !process.env.CODEX_WEB_GPT_SAVED_SEND_DIR || host.browserInteractionMode() !== 'automatic' ||
+      !target || Object.keys(target).length !== 2 || typeof target.conversationId !== 'string' ||
+      !UUID.test(target.conversationId) || typeof target.accountKey !== 'string' || !HASH.test(target.accountKey))
+    throw families.unavailable();
+  try {
+    return await host.withManualOperation('saved family discovery', async () => {
+      const scope = families.scopeFor(host, target);
+      const read = async () => {
+        const result = await readSavedHistory(host, {operation:'conversation', id:target.conversationId});
+        const data = checkedHistory(result, target);
+        if ((data.id !== undefined && data.id !== target.conversationId) ||
+            result.version !== 1 || await readSavedAccount(host) !== target.accountKey) throw families.unavailable();
+        checkIdle(data);
+        return data.current_node;
+      };
+      const parent = await read();
+      if (scope !== families.scopeFor(host, target)) throw families.unavailable();
+      const ui = await openSavedConversation(host, target.conversationId, null);
+      try {
+        const guard = () => {
+          if (!ui.sameSession() || families.scopeFor(host, target, ui.contents) !== scope) throw families.unavailable();
+        };
+        const {checked, choices} = await ui.familyMenu.inspect(guard);
+        if (parent !== await read()) throw families.unavailable();
+        const latest = await ui.readFamily();
+        if (latest?.checked !== checked || JSON.stringify(latest.choices) !== JSON.stringify(choices))
+          throw families.unavailable();
+        guard();
+        return {version:1, ...target, scope, checked, choices};
+      } finally { await ui.close(); }
+    });
+  } catch { throw families.unavailable(); }
+}
+
 async function sendSavedConversation(host, request) {
   if (host.profile !== "development" || process.env.CODEX_WEB_GPT_SAVED_SEND_ENABLED !== "1" || !process.env.CODEX_WEB_GPT_SAVED_SEND_DIR || host.browserInteractionMode() !== "automatic") throw fail("saved_send_disabled");
   validateRequest(request);
+  if (sender && (senderHost !== host || sender.directory !== process.env.CODEX_WEB_GPT_SAVED_SEND_DIR))
+    throw fail('saved_send_disabled');
+  senderHost = host;
   sender ??= new SavedSender({ directory: process.env.CODEX_WEB_GPT_SAVED_SEND_DIR,
     backgroundClose: true, onState: recordSendState,
+    familyScope: (target, contents) => families.scopeFor(host, target, contents),
     verifyAccount: () => readSavedAccount(host),
     readHistory: id => readSavedHistory(host, { operation: "conversation", id }),
     openConversation: (id, text, attachments) => openSavedConversation(host, id, text, attachments) });
   try {
     const result = await host.withManualOperation("saved conversation send", () => sender.send(request));
-    return {...result, accountKey: request.accountKey, conversationId: request.conversationId, transactionId: request.transactionId};
+    return {...result, ...(request.family ? {family:request.family} : {}), accountKey: request.accountKey, conversationId: request.conversationId, transactionId: request.transactionId};
   } catch (e) {
     if (e?.code === 'saved_send_uncertain_prior') return {version: 1, status: 'uncertain', error: e.code};
     throw fail(/^saved_send_[a-z_]+$/.test(e?.code || "") ? e.code : "saved_send_failed");
   }
 }
 
-module.exports = { SavedSender, validateRequest, acknowledgedMessage, sendSavedConversation, savedSendStatus, readComposerText, repairableComposerDraft, insertComposerText,
+module.exports = { savedFamilies, SavedSender, validateRequest, acknowledgedMessage, sendSavedConversation, savedSendStatus, readComposerText, repairableComposerDraft, insertComposerText,
   openSavedConversation, privateDirectory, readRecord, writeRecord, recordSendState };

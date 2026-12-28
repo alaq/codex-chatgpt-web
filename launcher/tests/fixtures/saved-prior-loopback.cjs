@@ -61,7 +61,13 @@ class FakeWindow {
   destroy() { this.closed = true; }
   isDestroyed() { return !!this.closed; }
 }
-require.cache[require.resolve('electron')] = {exports:{BrowserWindow:FakeWindow},loaded:true};
+const families = process.argv[3] === '--families' ? require('./family-window.cjs').fixture(id, text => {
+  if (++clicks === 2) {
+    data.mapping[next] = user(next, answer, text);
+    data.current_node = next;
+  }
+}) : null;
+require.cache[require.resolve('electron')] = {exports:{BrowserWindow:families?.FakeWindow ?? FakeWindow},loaded:true};
 const history = require('../../electron/saved-history.cjs');
 history.readSavedAccount = async () => sourceAccount;
 history.readSavedHistory = async (_, op) => {
@@ -79,6 +85,10 @@ SavedSender.prototype.send = function(request) { this.attempts=1; return send.ca
 const {BrowserControlServer} = require('../../electron/control-server.cjs');
 const host = {profile:'development',browserInteractionMode:()=>'automatic',view:{webContents:{session:{}}},
   withManualOperation: async (_,call)=>call()};
+if (families) host.savedFamilyBinding = (target, document) => ({
+  ...target, accountKey:sourceAccount, conversationId:id, document, dedicatedSaved:true,
+  authorized:true, workspaceKey:families.state.workspace || 'c'.repeat(64), grantKey:'d'.repeat(64),
+});
 (async () => {
   const server = await new BrowserControlServer({logger:{info(){},warn(){},error(){}},
     getBrowserHost:()=>host,getPreferences:()=>({})}).start();
@@ -90,9 +100,13 @@ const host = {profile:'development',browserInteractionMode:()=>'automatic',view:
       data.mapping[earlier] = user(earlier,parent,'First fixture');
       data.mapping[answer] = {id:answer,parent:earlier,message:{id:answer,author:{role:'assistant'},status:'finished_successfully',end_turn:true}};
       data.current_node=answer;
-    } else if (action.startsWith('prepare-')) duringPreparation = action.slice('prepare-'.length);
+    } else if (families && action === 'withdraw') families.state.disabled = true;
+    else if (families && action === 'restore') families.state.disabled = false;
+    else if (families && action === 'move') families.state.workspace = 'e'.repeat(64);
+    else if (families && action === 'back') delete families.state.workspace;
+    else if (action.startsWith('prepare-')) duringPreparation = action.slice('prepare-'.length);
     else if (action !== 'counts') changeSource(action);
-    console.log(JSON.stringify({opens,clicks,earlier,next}));
+    console.log(JSON.stringify({opens,clicks,earlier,next,...families?.state}));
   }
   await server.close();
 })().catch(()=>{process.exitCode=1;process.exit(1);});

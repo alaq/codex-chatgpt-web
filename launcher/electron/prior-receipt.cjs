@@ -1,5 +1,6 @@
 // Only the signed-in source can identify the earlier click. Persist a
 // separate proof without changing either original journal during the check.
+const {validFamily} = require('./saved-family.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const {createHash} = require('node:crypto');
@@ -19,7 +20,8 @@ function pinnedRecord(root, target, readRecord) {
     requireProof(stat.isDirectory() && stat.uid === process.getuid() && !(stat.mode & 0o077));
   }
   const record = readRecord(path.join(dir, 'active.json'));
-  requireProof(record?.version === 1 && record.status === 'submitting' && record.submitOutcome === 'click_returned'
+  requireProof(record && (record.family === undefined ? record.version === 1 : record.version === 2 && validFamily(record.family))
+    && record.status === 'submitting' && record.submitOutcome === 'click_returned'
     && record.accountKey === target.accountKey && record.conversationId === target.conversationId
     && hash(record.transactionId) && hash(record.textHash) && uuid(record.parentId)
     && !record.attachments && !record.attachmentHash && !record.uploadedAttachmentNames
@@ -89,13 +91,14 @@ function rememberProof(root, proof, readRecord, writeRecord) {
   else writeRecord(file, proof);
 }
 
-async function checkPrior(request, {root, readRecord, writeRecord, readHistory, verifyAccount, acknowledgedMessage, current}) {
+async function checkPrior(request, {root, readRecord, writeRecord, readHistory, verifyAccount, acknowledgedMessage, current, familyScope}) {
   const {accountKey, conversationId, action} = request;
   const target = {accountKey, conversationId};
   const identify = action === 'identify_prior';
   requireProof((identify || action === 'verify_prior') && hash(accountKey) && uuid(conversationId)
     && Object.keys(request).length === (identify ? 3 : 5) && path.isAbsolute(root) && current());
   const record = pinnedRecord(root, target, readRecord);
+  if (record.family) requireProof(familyScope(target) === record.family.scope);
   const pin = {version: 1, guardVersion: 2, ...target, priorTransactionId: record.transactionId, revision: digest(JSON.stringify(record))};
   if (identify) return pin;
   requireProof(request.priorTransactionId === pin.priorTransactionId && request.revision === pin.revision);
@@ -103,6 +106,7 @@ async function checkPrior(request, {root, readRecord, writeRecord, readHistory, 
   requireProof(result.version === 1 && result.accountKey === accountKey && await verifyAccount() === accountKey);
   const proof = proofFor(root, target, JSON.parse(result.raw), readRecord, acknowledgedMessage);
   requireProof(current() && proof.revision === pin.revision && proof.priorTransactionId === pin.priorTransactionId);
+  if (record.family) requireProof(familyScope(target) === record.family.scope);
   rememberProof(root, proof, readRecord, writeRecord);
   return {...pin, priorMessageId: proof.priorMessageId};
 }
